@@ -1,4 +1,9 @@
 (() => {
+  // Keep Ctrl-wheel available to Figma's canvas, but cancel Chromium's page zoom.
+  window.addEventListener('wheel', event => {
+    if (event.ctrlKey) event.preventDefault();
+  }, {passive:false});
+
   const post = window.__selectClipboardWrite;
   const generation = Math.random().toString(36).slice(2);
   const pending = new Map(); let sequence = 0;

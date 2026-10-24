@@ -16,6 +16,12 @@
 #undef Window
 
 namespace {
+std::string tab_group(CefRefPtr<Browser> browser) {
+  auto* owner = browser ? browser->owner() : nullptr;
+  auto tab = owner ? owner->tab_for(browser) : nullptr;
+  return tab ? tab->group_id : "";
+}
+
 GtkWidget* preference_row(GtkWidget* widget, const char* title) {
   if (ADW_IS_PREFERENCES_ROW(widget) && !g_strcmp0(adw_preferences_row_get_title(ADW_PREFERENCES_ROW(widget)), title)) return widget;
   for (auto* child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) if (auto* found = preference_row(child, title)) return found;
@@ -177,7 +183,27 @@ int main(int argc, char** argv) {
   if (self_test || render_test || auth_test) {
     app.state.restore_session = false;
     app.state.recent.clear();
+    if (self_test && g_getenv("SELECT_FOR_FIGMA_TEST_COPY_RESTORE")) {
+      app.state.restore_session = true;
+      app.state.groups = {{"a", "A", true}, {"b", "B", true}};
+      const std::string url = "https://www.figma.com/design/shared/Copies";
+      app.state.tabs = {{url, "Shared", "a"}, {url, "Shared", "b"}, {url, "Shared"}, {url, "Shared"}};
+      app.state.save(); app.state = State(app.state.directory());
+    }
     Window* window = app.new_window();
+    if (self_test && g_getenv("SELECT_FOR_FIGMA_TEST_COPY_RESTORE")) {
+      const int count = adw_tab_view_get_n_pages(window->tabs);
+      auto* first = workspace_tab(adw_tab_view_get_nth_page(window->tabs, 0));
+      bool shared = count == 4 && first && first->group_id == "a";
+      for (int i = 1; i < count; ++i) {
+        auto* tab = workspace_tab(adw_tab_view_get_nth_page(window->tabs, i));
+        shared &= tab && tab->browser == first->browser && tab->group_id == (i == 1 ? "b" : "");
+      }
+      g_print("Restore copies with one browser diagnostic: %s\n", shared ? "PASS" : "FAIL");
+      if (!shared) app.diagnostic_failed = true;
+      while (adw_tab_view_get_n_pages(window->tabs)) adw_tab_view_close_page(window->tabs, adw_tab_view_get_nth_page(window->tabs, 0));
+      app.state.groups.clear(); app.state.restore_session = false;
+    }
     if (auth_test) {
       const char* fixture = g_getenv("SELECT_FOR_FIGMA_AUTH_TEST_URL");
       if (!fixture || std::string(fixture).rfind("http://127.0.0.1:", 0) != 0) {
@@ -185,6 +211,31 @@ int main(int argc, char** argv) {
         app.diagnostic_failed = true; window->close();
       } else {
         window->current()->navigate(fixture);
+        if (g_getenv("SELECT_FOR_FIGMA_TEST_AUTH_ACCOUNT")) {
+          struct AccountClick { Window* window; bool sign_in = false, account = false; std::string title{}; int ready = 0; };
+          g_timeout_add_full(G_PRIORITY_DEFAULT, 100, +[](gpointer p) -> gboolean {
+            auto* test = static_cast<AccountClick*>(p); auto browser = test->window->current();
+            if (test->window->closing) return G_SOURCE_REMOVE;
+            if (!browser || browser->loading) return G_SOURCE_CONTINUE;
+            if (test->title != browser->name) { test->title = browser->name; test->ready = 0; }
+            if (++test->ready < 4) return G_SOURCE_CONTINUE;
+            const bool sign_in = !test->sign_in && browser->name == "ACCOUNT START";
+            const bool account = test->sign_in && !test->account && browser->is_auth_popup && browser->name == "ACCOUNT CHOOSER";
+            if (sign_in || account) {
+              graphene_rect_t bounds;
+              if (!gtk_widget_compute_bounds(browser->surface(), GTK_WIDGET(test->window->window), &bounds)) return G_SOURCE_CONTINUE;
+              auto* surface = gtk_native_get_surface(GTK_NATIVE(test->window->window));
+              const int x = bounds.origin.x + 100, y = bounds.origin.y + 60;
+              G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+              char* request = g_strdup_printf("{\"window\":%lu,\"start\":[%d,%d],\"end\":[%d,%d],\"click\":true,\"button\":1}",gdk_x11_surface_get_xid(surface),x,y,x,y);
+              G_GNUC_END_IGNORE_DEPRECATIONS
+              const auto path = test->window->app.screenshot + (sign_in ? ".sign-in.drag.json" : ".account.drag.json");
+              g_file_set_contents(path.c_str(),request,-1,nullptr);g_free(request);
+              if (sign_in) test->sign_in = true; else test->account = true;
+            }
+            return test->account ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+          }, new AccountClick{window}, +[](gpointer p) { delete static_cast<AccountClick*>(p); });
+        }
         if (g_getenv("SELECT_FOR_FIGMA_TEST_ZANE_ACCOUNT")) {
           auto* account=app.zane_account_window(false);
           if (account) { std::string url=fixture; url.replace(url.find("role=main"),9,"role=zane"); account->current()->navigate(url); }
@@ -305,6 +356,78 @@ int main(int argc, char** argv) {
             },30);
           });
         </script>)HTML";
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_INPUT")) html += R"HTML(<textarea id="paste-field" style="position:fixed;left:40px;top:100px;width:400px;height:150px"></textarea><script>
+        window.inputStage=0;window.renameCount=0;window.pasteEvents=0;window.pasteKeyUps=0;
+        window.inputCheck=(name,ok)=>console.info('select-input-check:'+name+':'+(ok?'PASS':'FAIL'));
+        document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.key.toLowerCase()==='r'){e.preventDefault();renameCount++;}});
+        document.addEventListener('keyup',e=>{if(e.key.toLowerCase()==='v')pasteKeyUps++;});
+        document.addEventListener('paste',e=>{
+          pasteEvents++;
+          if(inputStage===1) document.querySelector('#paste-field').value+=e.clipboardData.getData('text/plain');
+          if(inputStage===2){
+            e.preventDefault();
+            inputCheck('Image alternatives paste once with rich data',pasteEvents===3&&e.clipboardData.files.length===1&&e.clipboardData.files[0].type==='image/png'&&e.clipboardData.getData('text/html')==='<b>Rich item</b>'&&e.clipboardData.getData('application/x-figma')==='figma-fixture');
+          }
+          if(inputStage===3){
+            e.preventDefault();
+            inputCheck('HTML image alternative does not duplicate image',pasteEvents===4&&e.clipboardData.files.length===1&&e.clipboardData.getData('text/html')==='<b>Rich item</b>'&&!e.clipboardData.getData('application/x-figma'));
+          }
+          if(inputStage===4){
+            const plain=e.clipboardData.files.length===0&&e.clipboardData.types.length===1&&e.clipboardData.getData('text/plain')==='Rich item';
+            setTimeout(()=>{const ok=plain&&pasteEvents===5&&document.querySelector('#paste-field').value==='Rich item';inputCheck('Plain text paste inserts once',ok);document.title=ok?'WebGL + Input OK':'Input FAILED';},0);
+          }
+        });
+      </script>)HTML";
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS")) html += R"HTML(<script>
+        window.shortcutEvents=[];
+        for(const type of ['keydown','keyup'])document.addEventListener(type,e=>{
+          shortcutEvents.push({type:e.type,key:e.key,code:e.code,keyCode:e.keyCode,ctrl:e.ctrlKey,shift:e.shiftKey,alt:e.altKey,trusted:e.isTrusted});
+          e.preventDefault();
+        });
+      </script>)HTML";
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG")) html += R"HTML(
+        <div id="drag-source" style="position:fixed;left:40px;top:100px;width:160px;height:80px;background:orange;user-select:none;touch-action:none">Layer A</div>
+        <div id="drag-target" style="position:fixed;left:300px;top:100px;width:160px;height:80px;background:lightblue">Layer B</div>
+        <script>
+          const source=document.querySelector('#drag-source'), target=document.querySelector('#drag-target');
+          const check=(name,ok)=>console.info('select-input-check:'+name+':'+(ok?'PASS':'FAIL'));
+          let starts=0,moves=0,ends=0,drops=0;
+          if(location.hash.startsWith('#html5')) {
+            source.draggable=true;
+            const sidebar=location.hash.includes('sidebar');
+            if(sidebar){source.style.cssText='position:fixed;left:40px;top:100px;width:160px;height:32px';target.style.cssText='position:fixed;left:40px;top:160px;width:160px;height:120px';}
+            const format=sidebar?'application/x-figma-layer':'text/plain';
+            source.addEventListener('dragstart',e=>{starts++;e.dataTransfer.setData(format,'Layer A');e.dataTransfer.effectAllowed='move';});
+            target.addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect='move';});
+            target.addEventListener('drop',e=>{e.preventDefault();drops++;target.append(source);check('HTML layer drop retains trusted data',e.isTrusted&&drops===1&&e.dataTransfer.getData(format)==='Layer A');});
+            source.addEventListener('dragend',e=>{
+              ends++;
+              if(location.hash.includes('cancel')) {
+                check('Canceled layer drag never drops',drops===0);
+                check('Canceled layer drag ends once',e.isTrusted&&starts===1&&ends===1&&e.dataTransfer.dropEffect==='none');
+              } else check('HTML layer drag ends once with move',e.isTrusted&&starts===1&&ends===1&&drops===1&&e.dataTransfer.dropEffect==='move');
+            });
+          } else {
+            source.addEventListener('pointerdown',e=>{starts++;source.setPointerCapture(e.pointerId);});
+            source.addEventListener('pointermove',e=>{if(e.isTrusted&&e.buttons===1)moves++;});
+            source.addEventListener('pointerup',e=>{ends++;check('Pointer layer drag retains held button',starts===1&&moves>=5);check('Pointer layer drag releases once at destination',e.isTrusted&&ends===1&&e.buttons===0&&Math.abs(e.clientX-360)<=2&&Math.abs(e.clientY-140)<=2);});
+          }
+        </script>)HTML";
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_FILE_DROP")) html += R"HTML(<script>
+        window.fileDrops=0;
+        window.inputCheck=(name,ok)=>console.info('select-input-check:'+name+':'+(ok?'PASS':'FAIL'));
+        document.addEventListener('dragover',e=>e.preventDefault());
+        document.addEventListener('drop',async e=>{
+          e.preventDefault();fileDrops++;
+          const files=[...e.dataTransfer.files];
+          const native=e.isTrusted&&fileDrops===1&&files.length===2&&Math.abs(e.clientX-100)<=2&&Math.abs(e.clientY-100)<=2;
+          inputCheck('Native file drop reaches canvas once at pointer',native);
+          const texts=await Promise.all(files.map(file=>file.text()));
+          const bytes=files[0]?.name==='shape one.svg'&&files[1]?.name==='shape two.svg'&&texts[0]?.includes('fill="red"')&&texts[1]?.includes('fill="blue"');
+          inputCheck('Dropped files retain names and readable contents',bytes);
+          document.title=native&&bytes?'WebGL + File Drop OK':'File Drop FAILED';
+        });
+      </script>)HTML";
       if (g_getenv("SELECT_FOR_FIGMA_TEST_COPY")) html += R"HTML(<span id="copy-selection">Selected page text ✓</span><input id="copy-input"><button style="position:fixed;left:600px;top:300px;width:120px;height:60px" onclick="const el=document.querySelector('#copy-input');el.focus();el.select();document.execCommand('copy')">Copy fixture</button><script>
         window.copyMode='';
         document.addEventListener('copy',e=>{if(copyMode==='rich'){e.clipboardData.setData('text/plain','Figma objects ✓');e.clipboardData.setData('text/html','<b>Figma objects ✓</b>');e.clipboardData.setData('application/x-figma','fixture-objects');e.preventDefault();e.stopImmediatePropagation();}});
@@ -339,9 +462,176 @@ int main(int argc, char** argv) {
         document.addEventListener('wheel',e=>{if(e.isTrusted&&e.ctrlKey&&e.deltaY<0)fixtureCanvasInput.wheel=true;e.preventDefault();},{passive:false});
         document.addEventListener('keydown',e=>{if(e.isTrusted&&e.shiftKey&&e.code==='Digit1')fixtureCanvasInput.key=true;});
       </script>)HTML";
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_PREVIEW_WINDOWS")) html += R"HTML(<script>
+        setTimeout(()=>{
+          const blank=window.open('about:blank','blank-preview');
+          if(blank) blank.document.write('<title>Blank preview OK</title><script>document.body.textContent=window.opener?"opener preserved":"missing opener";<\/script>');
+          const blob=URL.createObjectURL(new Blob(['<title>Blob preview OK</title><p>Preview</p>'],{type:'text/html'}));
+          window.open(blob,'blob-preview');
+        },400);
+      </script>)HTML";
       char* encoded = g_base64_encode(reinterpret_cast<const guchar*>(html.data()), html.size());
-      const std::string address = std::string("data:text/html;base64,") + encoded;
+      const std::string address = std::string("data:text/html;base64,") + encoded + (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG_CANCEL") ? "#html5-cancel" : g_getenv("SELECT_FOR_FIGMA_TEST_SIDEBAR_DRAG") ? "#html5-sidebar" : g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG_HTML5") ? "#html5" : "");
       auto first = window->open(address); g_free(encoded);
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_PAGE_ZOOM")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);
+        if (!browser->cef_browser() || browser->loading) return G_SOURCE_CONTINUE;
+        auto host=browser->cef_browser()->GetHost();
+        CefKeyEvent key; key.type=KEYEVENT_RAWKEYDOWN; key.windows_key_code=187; key.native_key_code=21; key.modifiers=EVENTFLAG_CONTROL_DOWN;
+        host->SendKeyEvent(key); key.type=KEYEVENT_KEYUP; host->SendKeyEvent(key);
+        CefMouseEvent wheel; wheel.x=100; wheel.y=100; wheel.modifiers=EVENTFLAG_CONTROL_DOWN;
+        host->SendMouseWheelEvent(wheel,0,120);
+        g_timeout_add_full(G_PRIORITY_DEFAULT,500,+[](gpointer p)->gboolean {
+          auto browser=*static_cast<CefRefPtr<Browser>*>(p);
+          if (!browser->owner() || !browser->cef_browser()) return G_SOURCE_REMOVE;
+          const bool ok=browser->cef_browser()->GetHost()->GetZoomLevel()==0;
+          g_print("Page zoom disabled diagnostic: %s\n",ok?"PASS":"FAIL");
+          if(!ok) browser->owner()->app.diagnostic_failed=true;
+          return G_SOURCE_REMOVE;
+        },new CefRefPtr<Browser>(browser),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+        return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_PREVIEW_WINDOWS")) g_timeout_add(2500,+[](gpointer p)->gboolean {
+        auto* window=static_cast<Window*>(p); int previews=0;
+        for(const auto& candidate:window->app.windows) if(candidate.get()!=window && !candidate->destroyed) {
+          auto browser=candidate->current();
+          if(browser && browser->is_preview && !browser->is_auth_popup &&
+              (browser->name=="Blank preview OK" || browser->name=="Blob preview OK")) ++previews;
+        }
+        const bool ok=previews==2;
+        g_print("Separate preview windows diagnostic: %s\n",ok?"PASS":"FAIL");
+        if(!ok) window->app.diagnostic_failed=true;
+        return G_SOURCE_REMOVE;
+      },window);
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
+        if(browser->name != "WebGL OK" || browser->loading)return G_SOURCE_CONTINUE;
+        browser->cef_browser()->GetMainFrame()->ExecuteJavaScript("window.initialBrowserFocus=document.hasFocus();","select-for-figma://diagnostic",1);
+        graphene_rect_t bounds;
+        if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
+        double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        char* request=g_strdup_printf("{\"window\":%lu,\"click\":true,\"button\":1,\"start\":[%d,%d],\"end\":[0,0],\"shortcuts\":[[\"Control_L\",\"r\"],[\"Control_L\",\"Shift_L\",\"r\"],[\"Control_L\",\"Shift_L\",\"o\"],[\"Control_L\",\"Shift_L\",\"c\"],[\"Control_L\",\"j\"],[\"Control_L\",\"Shift_L\",\"slash\"],[\"Control_L\",\"d\"],[\"Control_L\",\"z\"],[\"Control_L\",\"Shift_L\",\"g\"],[\"Shift_L\",\"1\"],[\"Shift_L\",\"9\"],[\"Alt_L\",\"a\"],[\"Control_L\",\"Alt_L\",\"v\"],[\"v\"]]}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+140+sy));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);
+        g_timeout_add_full(G_PRIORITY_DEFAULT,100,+[](gpointer p)->gboolean {
+          auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window||!browser->cef_browser())return G_SOURCE_REMOVE;
+          if(!g_file_test((window->app.screenshot+".drag.done").c_str(),G_FILE_TEST_EXISTS))return G_SOURCE_CONTINUE;
+          browser->cef_browser()->GetMainFrame()->ExecuteJavaScript(R"JS(
+            const check=(name,ok)=>console.info('select-input-check:'+name+':'+(ok?'PASS':'FAIL'));
+            const matching=(type,code)=>shortcutEvents.filter(e=>e.type===type&&e.code===code);
+            check('Editor Ctrl shortcuts arrive once', ['KeyD','KeyZ'].every(code=>{const events=matching('keydown',code);return events.length===1&&events[0].ctrl&&events[0].trusted;}));
+            check('Browser command conflicts reach editor', ['KeyR','KeyO','KeyC','KeyJ','Slash'].every(code=>matching('keydown',code).some(e=>e.ctrl&&e.trusted)));
+            check('Ctrl Shift R reaches editor',matching('keydown','KeyR').some(e=>e.ctrl&&e.shift));
+            check('Editor combined modifiers arrive',matching('keydown','KeyG').some(e=>e.ctrl&&e.shift&&e.keyCode===71));
+            check('Editor Shift digit keeps physical key',matching('keydown','Digit1').some(e=>e.shift&&e.key==='!'&&e.keyCode===49));
+            check('Parenthesis reaches editor',matching('keydown','Digit9').some(e=>e.shift&&e.key==='('&&e.keyCode===57));
+            check('Paste properties reaches editor',matching('keydown','KeyV').some(e=>e.ctrl&&e.alt&&e.trusted));
+            check('Editor Alt shortcut arrives',matching('keydown','KeyA').some(e=>e.alt));
+            check('Modifier presses include their own state',matching('keydown','ControlLeft').every(e=>e.ctrl)&&matching('keydown','ShiftLeft').every(e=>e.shift)&&matching('keydown','AltLeft').every(e=>e.alt));
+            check('Modifier releases clear their own state',matching('keyup','ControlLeft').every(e=>!e.ctrl)&&matching('keyup','ShiftLeft').every(e=>!e.shift)&&matching('keyup','AltLeft').every(e=>!e.alt));
+            check('Tool key follows shortcuts without held modifiers',matching('keydown','KeyV').some(e=>e.key==='v'&&!e.ctrl&&!e.shift&&!e.alt));
+            check('Editor owns keyboard focus after startup',window.initialBrowserFocus===true);
+          )JS","select-for-figma://diagnostic",1);return G_SOURCE_REMOVE;
+        },new CefRefPtr<Browser>(browser),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
+        if(browser->name != "WebGL OK" || browser->loading)return G_SOURCE_CONTINUE;
+        graphene_rect_t bounds;
+        if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
+        double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        char* request=g_strdup_printf("{\"window\":%lu,\"start\":[%d,%d],\"end\":[%d,%d]%s}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+(g_getenv("SELECT_FOR_FIGMA_TEST_SIDEBAR_DRAG")?115:140)+sy),static_cast<int>(bounds.origin.x+(g_getenv("SELECT_FOR_FIGMA_TEST_SIDEBAR_DRAG")?100:360)+sx),static_cast<int>(bounds.origin.y+(g_getenv("SELECT_FOR_FIGMA_TEST_SIDEBAR_DRAG")?200:140)+sy),g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG_CANCEL") ? ",\"shortcuts\":[[\"Escape\"]]" : "");
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
+        graphene_rect_t bounds;
+        if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
+        double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        char* request=g_strdup_printf("{\"window\":%lu,\"click\":true,\"button\":1,\"start\":[%d,%d],\"end\":[0,0],\"shortcuts\":[[\"t\"],[\"a\"],[\"t\"],[\"b\"],[\"Shift_L\",\"c\"],[\"Return\"],[\"BackSpace\"],[\"Tab\"],[\"Control_L\",\"Shift_L\",\"u\"],[\"e\"],[\"9\"],[\"Return\"],[\"Control_L\",\"Shift_L\",\"u\"],[\"1\"],[\"f\"],[\"6\"],[\"0\"],[\"0\"],[\"Return\"],[\"Control_L\",\"a\"],[\"t\"],[\"d\"]]}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+150+sy));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);
+        return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_INPUT")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window||!browser->cef_browser())return G_SOURCE_REMOVE;
+        auto** reload=gtk_application_get_accels_for_action(GTK_APPLICATION(window->app.gtk_app),"win.reload");
+        const bool shortcut=reload[0]&&(std::string(reload[0])=="<Control>F5"||std::string(reload[0])=="<Primary>F5");g_strfreev(reload);
+        g_print("Reload shortcut leaves Ctrl R to editor diagnostic: %s\n",shortcut?"PASS":"FAIL");if(!shortcut)window->app.diagnostic_failed=true;
+        gdk_clipboard_set_text(gtk_widget_get_clipboard(browser->widget()),"Native once ✓");
+        graphene_rect_t bounds;
+        if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
+        double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        char* request=g_strdup_printf("{\"window\":%lu,\"click\":true,\"button\":1,\"start\":[%d,%d],\"end\":[0,0],\"shortcuts\":[[\"Control_L\",\"r\"],[\"Control_L\",\"v\"]]}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+150+sy));
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);
+        struct InputProbe{CefRefPtr<Browser> browser;int stage=0;};
+        g_timeout_add_full(G_PRIORITY_DEFAULT,500,+[](gpointer p)->gboolean{
+          auto* probe=static_cast<InputProbe*>(p);auto browser=probe->browser;auto* window=browser->owner();if(!window||browser->closing||!browser->cef_browser())return G_SOURCE_REMOVE;
+          auto frame=browser->cef_browser()->GetMainFrame();auto* clipboard=gtk_widget_get_clipboard(browser->widget());
+          if(probe->stage==0&&!g_file_test((window->app.screenshot+".drag.done").c_str(),G_FILE_TEST_EXISTS))return G_SOURCE_CONTINUE;
+          switch(probe->stage++){
+            case 0:
+              frame->ExecuteJavaScript("inputCheck('Ctrl R reaches editor',renameCount===1);inputCheck('Native Ctrl V inserts once',pasteEvents===1&&document.querySelector('#paste-field').value==='Native once ✓');inputCheck('Handled paste key release stays native',pasteKeyUps===0);inputStage=1;document.querySelector('#paste-field').value='';document.querySelector('#paste-field').focus();","select-for-figma://diagnostic",1);
+              gdk_clipboard_set_text(clipboard,"Handled once ✓");Clipboard::paste(*browser);break;
+            case 1:{
+              frame->ExecuteJavaScript("inputCheck('Page handled paste has no second insertion',pasteEvents===2&&document.querySelector('#paste-field').value==='Handled once ✓');inputStage=2;","select-for-figma://diagnostic",1);
+              const unsigned char pixel[]={255,0,0,255};auto* raw=g_bytes_new(pixel,sizeof pixel);
+              auto* image=gdk_memory_texture_new(1,1,GDK_MEMORY_R8G8B8A8,raw,4);g_bytes_unref(raw);
+              auto* png=gdk_texture_save_to_png_bytes(GDK_TEXTURE(image));g_object_unref(image);
+              auto* html=g_bytes_new_static("<b>Rich item</b>",16);auto* figma=g_bytes_new_static("figma-fixture",13);
+              GdkContentProvider* providers[]={gdk_content_provider_new_typed(G_TYPE_STRING,"Rich item"),gdk_content_provider_new_for_bytes("text/html",html),gdk_content_provider_new_for_bytes("application/x-figma",figma),gdk_content_provider_new_for_bytes("image/png",png),gdk_content_provider_new_for_bytes("image/jpeg",png)};
+              auto* content=gdk_content_provider_new_union(providers,G_N_ELEMENTS(providers));gdk_clipboard_set_content(clipboard,content);g_object_unref(content);
+              g_bytes_unref(png);g_bytes_unref(html);g_bytes_unref(figma);Clipboard::paste(*browser);break;
+            }
+            case 2: {
+              frame->ExecuteJavaScript("inputStage=3;","select-for-figma://diagnostic",1);
+              const unsigned char pixel[]={255,0,0,255};auto* raw=g_bytes_new(pixel,sizeof pixel);
+              auto* image=gdk_memory_texture_new(1,1,GDK_MEMORY_R8G8B8A8,raw,4);g_bytes_unref(raw);
+              auto* png=gdk_texture_save_to_png_bytes(GDK_TEXTURE(image));g_object_unref(image);
+              const char markup[]="<img src='data:image/png;base64,fixture'><b>Rich item</b>";
+              auto* html=g_bytes_new(markup,sizeof(markup)-1);
+              GdkContentProvider* providers[]={gdk_content_provider_new_typed(G_TYPE_STRING,"Rich item"),gdk_content_provider_new_for_bytes("text/html",html),gdk_content_provider_new_for_bytes("image/png",png),gdk_content_provider_new_for_bytes("image/jpeg",png)};
+              auto* content=gdk_content_provider_new_union(providers,G_N_ELEMENTS(providers));gdk_clipboard_set_content(clipboard,content);g_object_unref(content);
+              g_bytes_unref(png);g_bytes_unref(html);Clipboard::paste(*browser);break;
+            }
+            case 3:
+              frame->ExecuteJavaScript("inputStage=4;document.querySelector('#paste-field').value='';document.querySelector('#paste-field').focus();","select-for-figma://diagnostic",1);
+              Clipboard::paste(*browser,true);return G_SOURCE_REMOVE;
+          }
+          return G_SOURCE_CONTINUE;
+        },new InputProbe{browser},+[](gpointer p){delete static_cast<InputProbe*>(p);});return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
+      if (g_getenv("SELECT_FOR_FIGMA_TEST_FILE_DROP")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean{
+        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
+        auto* source=GTK_WINDOW(gtk_window_new());g_object_ref_sink(source);gtk_window_set_default_size(source,240,100);
+        auto* button=gtk_button_new_with_label("Drag two SVG files");gtk_window_set_child(source,button);
+        const auto one=window->app.state.directory()+"/shape one.svg",two=window->app.state.directory()+"/shape two.svg";
+        g_file_set_contents(one.c_str(),"<svg xmlns='http://www.w3.org/2000/svg'><rect fill=\"red\"/></svg>",-1,nullptr);
+        g_file_set_contents(two.c_str(),"<svg xmlns='http://www.w3.org/2000/svg'><rect fill=\"blue\"/></svg>",-1,nullptr);
+        GFile* files[]={g_file_new_for_path(one.c_str()),g_file_new_for_path(two.c_str())};
+        auto* list=gdk_file_list_new_from_array(files,2);auto* content=gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST,list);
+        g_boxed_free(GDK_TYPE_FILE_LIST,list);for(auto* file:files)g_object_unref(file);
+        auto* drag=gtk_drag_source_new();gtk_drag_source_set_actions(drag,GDK_ACTION_COPY);gtk_drag_source_set_content(drag,content);g_object_unref(content);
+        gtk_widget_add_controller(button,GTK_EVENT_CONTROLLER(drag));gtk_window_present(source);
+        g_object_set_data_full(G_OBJECT(window->window),"file-drop-source",source,+[](gpointer p){gtk_window_destroy(GTK_WINDOW(p));g_object_unref(p);});
+        g_timeout_add_full(G_PRIORITY_DEFAULT,350,+[](gpointer p)->gboolean{
+          auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
+          auto* source=GTK_WINDOW(g_object_get_data(G_OBJECT(window->window),"file-drop-source"));
+          graphene_rect_t bounds;
+          if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
+          double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
+          G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+          char* request=g_strdup_printf("{\"window\":%lu,\"start\":[120,50],\"end_window\":%lu,\"end\":[%d,%d]}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(source))),gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+100+sy));
+          G_GNUC_END_IGNORE_DEPRECATIONS
+          g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);return G_SOURCE_REMOVE;
+        },new CefRefPtr<Browser>(browser),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});return G_SOURCE_REMOVE;
+      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
       if (g_getenv("SELECT_FOR_FIGMA_TEST_TAB_SWITCHER")) g_timeout_add_full(G_PRIORITY_DEFAULT, 1500, +[](gpointer p) -> gboolean {
         auto first = *static_cast<CefRefPtr<Browser>*>(p); auto* window = first->owner();
         auto second = window->open(first->url+"#second", false, true);
@@ -390,7 +680,7 @@ int main(int argc, char** argv) {
               forward(); g_signal_emit_by_name(grid, "child-activated", gtk_flow_box_get_child_at_index(grid, selected())); check(w->current() == test->second && !gtk_widget_get_visible(panel), "click commits");
               w->workspace->activate(test->third); break;
             case 5:
-              forward(); adw_tab_view_close_page(w->tabs, adw_tab_view_get_page(w->tabs, test->second->widget())); break;
+              forward(); adw_tab_view_close_page(w->tabs, w->page_for(test->second)); break;
             case 6:
               check(!gtk_widget_get_visible(panel), "closed candidate cancels");
               forward(); release(); check(w->current() == test->first, "closed candidate pruned");
@@ -421,17 +711,6 @@ int main(int argc, char** argv) {
         }, new SwitchTest{window, first, second, third}, +[](gpointer p) { delete static_cast<SwitchTest*>(p); });
         return G_SOURCE_REMOVE;
       }, new CefRefPtr<Browser>(first), +[](gpointer p) { delete static_cast<CefRefPtr<Browser>*>(p); });
-      if (g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) g_timeout_add_full(G_PRIORITY_DEFAULT,1500,+[](gpointer p)->gboolean {
-        auto browser=*static_cast<CefRefPtr<Browser>*>(p);auto* window=browser->owner();if(!window)return G_SOURCE_REMOVE;
-        graphene_rect_t bounds;
-        if(!gtk_widget_compute_bounds(browser->surface(),GTK_WIDGET(window->window),&bounds)){window->app.diagnostic_failed=true;return G_SOURCE_REMOVE;}
-        double sx,sy;gtk_native_get_surface_transform(GTK_NATIVE(window->window),&sx,&sy);
-        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-        char* request=g_strdup_printf("{\"window\":%lu,\"click\":true,\"button\":1,\"start\":[%d,%d],\"end\":[0,0],\"shortcuts\":[[\"t\"],[\"a\"],[\"t\"],[\"b\"],[\"Shift_L\",\"c\"],[\"Return\"],[\"BackSpace\"],[\"Tab\"],[\"Control_L\",\"Shift_L\",\"u\"],[\"e\"],[\"9\"],[\"Return\"],[\"Control_L\",\"Shift_L\",\"u\"],[\"1\"],[\"f\"],[\"6\"],[\"0\"],[\"0\"],[\"Return\"],[\"Control_L\",\"a\"],[\"t\"],[\"d\"]]}",gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window->window))),static_cast<int>(bounds.origin.x+100+sx),static_cast<int>(bounds.origin.y+150+sy));
-        G_GNUC_END_IGNORE_DEPRECATIONS
-        g_file_set_contents((window->app.screenshot+".drag.json").c_str(),request,-1,nullptr);g_free(request);
-        return G_SOURCE_REMOVE;
-      },new CefRefPtr<Browser>(first),+[](gpointer p){delete static_cast<CefRefPtr<Browser>*>(p);});
       if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_THEME")) g_timeout_add_full(G_PRIORITY_DEFAULT, 2000, +[](gpointer p) -> gboolean {
         struct ThemeTest { CefRefPtr<Browser> browser; int step = 0; };
         g_timeout_add_full(G_PRIORITY_DEFAULT, 500, +[](gpointer p) -> gboolean {
@@ -789,10 +1068,11 @@ int main(int argc, char** argv) {
         } else if (app->render_test) {
           auto browser = window->current();
           g_print("Render diagnostic: title=%s; GPU shared frames=%s\n", browser ? browser->name.c_str() : "missing", browser && browser->gpu_frames ? "yes" : "no");
-          if (g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) {
+          if (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS") || g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG") || g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_INPUT") || g_getenv("SELECT_FOR_FIGMA_TEST_FILE_DROP") || g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) {
+            const int expected=g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS")?12:g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")?13:g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_INPUT")?7:2;
             const int count=browser?GPOINTER_TO_INT(g_object_get_data(G_OBJECT(browser->widget()),"input-checks")):0;
-            g_print("Editor input checks completed diagnostic: %s; %d/13\n",count==13?"PASS":"FAIL",count);
-            if(count!=13 || browser->name!="WebGL + Keyboard OK")app->diagnostic_failed=true;
+            g_print("Editor input checks completed diagnostic: %s; %d/%d\n",count==expected?"PASS":"FAIL",count,expected);
+            if(count!=expected)app->diagnostic_failed=true;
           }
           if (g_getenv("SELECT_FOR_FIGMA_TEST_TAB_SWITCHER")) {
             const bool complete = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(window->window), "tab-switcher-tested"));
@@ -804,6 +1084,108 @@ int main(int argc, char** argv) {
             if (!complete) app->diagnostic_failed = true;
           }
           if (!browser || browser->name.find("OK") == std::string::npos) app->diagnostic_failed = true;
+          if (g_getenv("SELECT_FOR_FIGMA_TEST_TAB_OPEN_CONTEXT")) {
+            // Keep the real fixture browser, but never load the synthetic file URLs.
+            app->smoke_test = true;
+            const unsigned active = Browser::active_count;
+            const std::string url = "https://www.figma.com/design/shared/Proxy";
+            browser->url = url;
+            auto first = window->current_tab();
+            const auto group_a = window->workspace->create_group("A", first);
+            auto check = [&](bool ok, const char* label) {
+              g_print("%s diagnostic: %s\n", label, ok ? "PASS" : "FAIL"); if (!ok) app->diagnostic_failed = true;
+            };
+            window->native_home(); app->open(url);
+            auto outside = window->current_tab();
+            check(outside != first && outside->group_id.empty() && outside->browser == browser && first->group_id == group_a && adw_tab_view_get_n_pages(window->tabs) == 2, "Open from Home creates outside proxy");
+            app->open(url);
+            check(window->current_tab() == outside && adw_tab_view_get_n_pages(window->tabs) == 2, "Repeated open reuses outside proxy");
+            window->workspace->activate(first); window->open(url);
+            check(window->current_tab() == first && adw_tab_view_get_n_pages(window->tabs) == 2, "Open inside group reuses group copy");
+            adw_tab_view_close_page(window->tabs, adw_tab_view_get_page(window->tabs, outside->widget()));
+            window->workspace->activate(first); window->workspace->toggle_group(group_a); window->open(url);
+            outside = window->current_tab();
+            check(outside != first && outside->group_id.empty() && first->group_id == group_a && adw_tab_view_get_n_pages(window->tabs) == 2, "Open after collapse creates outside proxy");
+            auto anchor = window->open("https://www.figma.com/design/other/Anchor", false, true);
+            const auto group_b = window->workspace->create_group("B", anchor);
+            window->open(url);
+            auto in_b = window->current_tab();
+            check(in_b != first && in_b != outside && in_b->group_id == group_b && in_b->browser == browser && first->group_id == group_a && outside->group_id.empty(), "Open in another group creates local proxy");
+            const int count = adw_tab_view_get_n_pages(window->tabs);
+            app->open(url);
+            check(window->current_tab() == in_b && adw_tab_view_get_n_pages(window->tabs) == count, "Application open preserves current group copy");
+            window->open(url, false, true);
+            check(window->current_tab() == in_b && adw_tab_view_get_n_pages(window->tabs) == count, "Deferred lookup does not create extra proxies");
+            auto* other = app->new_window(false); other->open(url);
+            auto peer = other->current_tab();
+            check(peer->group_id.empty() && peer->browser == browser && peer->owner() == other && other->current() == browser && adw_tab_view_get_n_pages(other->tabs) == 1 && adw_tab_view_get_n_pages(window->tabs) == count, "Open in another window creates shared proxy");
+            other->open(url);
+            check(other->current_tab() == peer && adw_tab_view_get_n_pages(other->tabs) == 1, "Other window reuses its proxy");
+            other->close(); window->native_home(); app->open(url);
+            check(window->current_tab() == outside && adw_tab_view_get_n_pages(window->tabs) == count, "Home reuses outside copy instead of entering a group");
+            check(Browser::active_count == active && !browser->closing, "Automatic proxies retain one live browser");
+            window->close(); return G_SOURCE_REMOVE;
+          }
+          if (g_getenv("SELECT_FOR_FIGMA_TEST_TAB_COPIES")) {
+            auto first = window->current_tab(); const unsigned active = Browser::active_count;
+            auto a = window->copy_tab(first, ""); const auto group_a = window->workspace->create_group("A", a);
+            auto b = window->copy_tab(first, ""); const auto group_b = window->workspace->create_group("B", b);
+            auto check = [&](bool ok, const char* label) {
+              g_print("%s diagnostic: %s\n", label, ok ? "PASS" : "FAIL"); if (!ok) app->diagnostic_failed = true;
+            };
+            check(a->browser == first->browser && b->browser == first->browser && Browser::active_count == active, "Copies share one live browser");
+            window->workspace->activate(first);
+            check(window->current_tab() == first && first->group_id.empty() && a->group_id == group_a && b->group_id == group_b, "Independent copy group membership");
+            window->workspace->activate(a);
+            check(window->current_tab() == a && gtk_widget_get_parent(browser->widget()) == a->widget(), "Copy activates shared canvas");
+            g_signal_emit_by_name(window->tabs, "setup-menu", window->page_for(browser));
+            g_action_group_activate_action(G_ACTION_GROUP(window->window), "tab-group-copy", g_variant_new_string(""));
+            auto outside = window->current_tab();
+            check(outside != a && outside != first && outside->group_id.empty() && outside->browser == browser, "Add copy outside groups action");
+            g_signal_emit_by_name(window->tabs, "setup-menu", window->page_for(browser));
+            g_action_group_activate_action(G_ACTION_GROUP(window->window), "tab-duplicate", nullptr);
+            auto duplicate = window->current_tab();
+            check(duplicate != outside && duplicate->browser == browser && duplicate->group_id.empty(), "Duplicate tab action");
+            g_action_group_activate_action(G_ACTION_GROUP(window->window), "next-tab", nullptr);
+            check(window->current_tab() != duplicate && window->current() == browser, "Keyboard selects individual copies");
+            auto previous = window->current_tab(); window->cycle_tabs(1); window->finish_tab_cycle(true);
+            check(window->current_tab() != previous && window->current() == browser, "Ctrl Tab selects individual copies");
+            window->workspace->assign(a, group_b);
+            check(a->group_id == group_b && b->group_id == group_b && first->group_id.empty(), "Moving one copy preserves other placements");
+            window->workspace->assign(a, group_a);
+            browser->OnTitleChange(browser->cef_browser(), "Shared title — Figma");
+            check(std::string(adw_tab_page_get_title(adw_tab_view_get_page(window->tabs, first->widget()))) == "Shared title" &&
+                  std::string(adw_tab_page_get_title(adw_tab_view_get_page(window->tabs, b->widget()))) == "Shared title", "Title changes update every copy");
+            browser->url = "https://www.figma.com/design/shared/Copies";
+            app->state.restore_session = true;
+            app->persist(); app->state.save(); State saved(app->state.directory());
+            check(saved.tabs.size() == 5 && saved.groups.size() == 2, "Copy placements persist");
+            window->workspace->show_overview(true);
+            check(window->workspace->overview_group(group_a) && window->workspace->overview_group(group_b) && window->workspace->preview_button(first.get()) && window->workspace->preview_button(outside.get()), "Overview keeps separate copies");
+            window->workspace->show_overview(false);
+            adw_tab_view_close_page(window->tabs, adw_tab_view_get_page(window->tabs, a->widget()));
+            check(!browser->closing && Browser::active_count == active && adw_tab_view_get_n_pages(window->tabs) == 4, "Closing a copy keeps browser alive");
+            auto* other = app->new_window(false);
+            adw_tab_view_transfer_page(window->tabs, adw_tab_view_get_page(window->tabs, b->widget()), other->tabs, 0);
+            other->workspace->activate(b);
+            check(b->owner() == other && browser->owner() == other && b->group_id == group_b && Browser::active_count == active, "Copy transfers without a new browser");
+            other->close();
+            check(!browser->closing && browser->owner() == window && Browser::active_count == active, "Closing copied window keeps original alive");
+            window->workspace->activate(first);
+            adw_tab_view_close_other_pages(window->tabs, window->page_for(browser));
+            check(adw_tab_view_get_n_pages(window->tabs) == 1 && !browser->closing && Browser::active_count == active, "Close other copies keeps selected browser alive");
+            // Emulate the History API commit following a creation redirect.
+            const int count = adw_tab_view_get_n_pages(window->tabs);
+            browser->url = "https://www.figma.com/design/old/Before-redirect";
+            auto request = CefRequest::Create(); request->SetURL("https://www.figma.com/design/created/New-file");
+            check(!browser->OnBeforeBrowse(browser->cef_browser(), browser->cef_browser()->GetMainFrame(), request, false, true), "Creation redirect stays in its browser");
+            browser->OnAddressChange(browser->cef_browser(), browser->cef_browser()->GetMainFrame(), request->GetURL());
+            check(browser->url == request->GetURL().ToString() && adw_tab_view_get_n_pages(window->tabs) == count && Browser::active_count == active, "Redirect commit does not reopen old URL");
+            browser->url = "https://www.figma.com/design/new";
+            browser->OnAddressChange(browser->cef_browser(), browser->cef_browser()->GetMainFrame(), request->GetURL());
+            check(browser->url == request->GetURL().ToString() && adw_tab_view_get_n_pages(window->tabs) == count, "Creation commit does not reopen creation URL");
+            window->close(); return G_SOURCE_REMOVE;
+          }
           if (g_getenv("SELECT_FOR_FIGMA_TEST_CREATION_RACE")) {
             const bool one = Browser::active_count == 1;
             g_print("Single browser after creation/navigation race diagnostic: %s; active=%u\n",one ? "PASS" : "FAIL",Browser::active_count);
@@ -892,7 +1274,7 @@ int main(int argc, char** argv) {
                 auto* second = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs, 1))), "browser"));
                 if (g_getenv("SELECT_FOR_FIGMA_TEST_RENDER_GROUPS")) {
                   auto* first = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs, 0))), "browser"));
-                  auto* card = window->workspace->overview_group(first->group_id); auto* content = gtk_button_get_child(GTK_BUTTON(card));
+                  auto* card = window->workspace->overview_group(tab_group(first)); auto* content = gtk_button_get_child(GTK_BUTTON(card));
                   auto* grid = gtk_widget_get_first_child(gtk_widget_get_first_child(content)); int count = 0; for (auto* child = gtk_widget_get_first_child(grid); child; child = gtk_widget_get_next_sibling(child)) ++count;
                   const bool previews = GTK_IS_GRID(grid) && count == 4;
                   g_print("Group preview grid diagnostic: %s\n", previews ? "PASS" : "FAIL"); if (!previews) app->diagnostic_failed = true;
@@ -918,7 +1300,7 @@ int main(int argc, char** argv) {
                       g_print("Group drawer diagnostic: %s\n",drawer ? "PASS" : "FAIL"); if (!drawer) app->diagnostic_failed = true;
                       if (g_getenv("SELECT_FOR_FIGMA_TEST_DRAWER_LAYOUT")) {
                         graphene_rect_t panel{}, card{};
-                        const bool measured = gtk_widget_compute_bounds(ui->group_drawer(),ui->overview(),&panel) && gtk_widget_compute_bounds(ui->overview_group(probe->member->group_id),ui->overview(),&card);
+                        const bool measured = gtk_widget_compute_bounds(ui->group_drawer(),ui->overview(),&panel) && gtk_widget_compute_bounds(ui->overview_group(tab_group(probe->member)),ui->overview(),&card);
                         const double gap = panel.origin.y-card.origin.y-card.size.height;
                         const bool adjacent = measured && gap >= 0 && gap <= 6;
                         const bool anchored = measured && std::abs(panel.origin.y-probe->top) <= 1 && probe->height > 0 && probe->height < panel.size.height;
@@ -1007,12 +1389,12 @@ int main(int argc, char** argv) {
                 if (GTK_IS_POPOVER(popup)) gtk_popover_popdown(GTK_POPOVER(popup));
                 probe->other = app->new_window(false);
                 gtk_window_present(probe->other->window);
-                adw_tab_view_transfer_page(window->tabs,adw_tab_view_get_page(window->tabs,probe->second->widget()),probe->other->tabs,0); app->queue_save(); break;
+                adw_tab_view_transfer_page(window->tabs,window->page_for(probe->second),probe->other->tabs,0); app->queue_save(); break;
               }
               case 2: {
                 const bool preserved = app->state.groups.size() == 1 && app->group_in_use(probe->live) && probe->second->owner() == probe->other;
                 g_print("Empty group cleanup preserves other windows diagnostic: %s\n",preserved ? "PASS" : "FAIL"); if (!preserved) app->diagnostic_failed = true;
-                adw_tab_view_close_page(probe->other->tabs,adw_tab_view_get_page(probe->other->tabs,probe->second->widget())); break;
+                adw_tab_view_close_page(probe->other->tabs,probe->other->page_for(probe->second)); break;
               }
               case 4: {
                 const bool removed = app->state.groups.empty(); g_print("Last member closes group diagnostic: %s\n",removed ? "PASS" : "FAIL"); if (!removed) app->diagnostic_failed = true;
@@ -1064,7 +1446,7 @@ int main(int argc, char** argv) {
                 const bool visible = measured && bounds.origin.x >= -1 && bounds.origin.x+bounds.size.width <= gtk_widget_get_width(GTK_WIDGET(scroll))+1;
                 g_print("Overflow selected tab visible diagnostic: %s; x=%.0f width=%.0f viewport=%d value=%.0f\n",visible ? "PASS" : "FAIL",bounds.origin.x,bounds.size.width,gtk_widget_get_width(GTK_WIDGET(scroll)),gtk_adjustment_get_value(adjustment)); if (!visible) app->diagnostic_failed = true;
                 if (g_getenv("SELECT_FOR_FIGMA_TEST_OVERFLOW_GROUP")) {
-                  auto* collapse = ui->group_button(probe->last->group_id); graphene_rect_t control;
+                  auto* collapse = ui->group_button(tab_group(probe->last)); graphene_rect_t control;
                   const bool fixed = collapse && gtk_widget_compute_bounds(collapse,ui->strip(),&control) && control.origin.x >= 0 && control.origin.x+control.size.width <= gtk_widget_get_width(ui->strip());
                   g_print("Overflow group collapse stays visible diagnostic: %s\n",fixed ? "PASS" : "FAIL"); if (!fixed) app->diagnostic_failed = true;
                 }
@@ -1105,13 +1487,13 @@ int main(int argc, char** argv) {
             if (test->step == 2 && !g_file_test((app->screenshot+".drag.done").c_str(),G_FILE_TEST_EXISTS) && ++test->attempts < 20) return G_SOURCE_CONTINUE;
             if (test->step == 4) {
               bool correct;
-              if (test->merge) correct = !test->first->group_id.empty() && test->first->group_id == test->second->group_id && app->state.groups.size() == 1;
-              else if (test->ungroup) correct = test->first->group_id.empty() && test->second->group_id == test->id && test->first->owner() == window;
+              if (test->merge) correct = !tab_group(test->first).empty() && tab_group(test->first) == tab_group(test->second) && app->state.groups.size() == 1;
+              else if (test->ungroup) correct = tab_group(test->first).empty() && tab_group(test->second) == test->id && test->first->owner() == window;
               else {
                 auto* destination = test->first->owner();
                 correct = destination && destination != window && app->windows.size() == 2 && destination->current() == (test->whole ? test->second : test->first) && !destination->workspace->overview_open();
-                if (test->whole) correct &= test->first->group_id == test->id && test->second->group_id == test->id && test->second->owner() == destination && adw_tab_view_get_n_pages(destination->tabs) == 2;
-                else correct &= test->first->group_id.empty() && test->second->owner() == window && test->second->group_id == test->id;
+                if (test->whole) correct &= tab_group(test->first) == test->id && tab_group(test->second) == test->id && test->second->owner() == destination && adw_tab_view_get_n_pages(destination->tabs) == 2;
+                else correct &= tab_group(test->first).empty() && test->second->owner() == window && tab_group(test->second) == test->id;
               }
               g_print("%s %s diagnostic: %s\n",test->overview ? "Overview" : "Header",test->merge ? "drag creates group" : test->ungroup ? "drag to empty space ungroups" : test->whole ? "whole group detaches to new window" : "tab detaches to new window",correct ? "PASS" : "FAIL");
               if (!correct) app->diagnostic_failed = true;
@@ -1175,8 +1557,8 @@ int main(int argc, char** argv) {
                 auto* first = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs, 0))), "browser"));
                 auto* second = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs, 1))), "browser"));
                 auto* third = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs, 2))), "browser"));
-                const bool reordered = test->members && test->plain ? (first == test->second.get() && second == test->third.get() && third == test->fourth.get() && test->first->group_id.empty()) : test->members && test->join ? (first == test->second.get() && second == test->third.get() && third == test->first.get()) : test->join ? (first == test->first.get() && second == test->second.get() && third == test->fourth.get() && test->fourth->group_id == test->first_id) : test->plain ? (first == test->third.get() && second == test->fourth.get() && third == test->first.get()) : test->members ? (first == test->second.get() && second == test->first.get() && third == test->third.get()) : (first == test->third.get() && second == test->first.get() && third == test->second.get());
-                const bool intact = test->first->group_id == (test->members && test->plain ? "" : test->members && test->join ? test->second_id : test->first_id) && test->second->group_id == test->first_id && test->third->group_id == test->second_id;
+                const bool reordered = test->members && test->plain ? (first == test->second.get() && second == test->third.get() && third == test->fourth.get() && tab_group(test->first).empty()) : test->members && test->join ? (first == test->second.get() && second == test->third.get() && third == test->first.get()) : test->join ? (first == test->first.get() && second == test->second.get() && third == test->fourth.get() && tab_group(test->fourth) == test->first_id) : test->plain ? (first == test->third.get() && second == test->fourth.get() && third == test->first.get()) : test->members ? (first == test->second.get() && second == test->first.get() && third == test->third.get()) : (first == test->third.get() && second == test->first.get() && third == test->second.get());
+                const bool intact = tab_group(test->first) == (test->members && test->plain ? "" : test->members && test->join ? test->second_id : test->first_id) && tab_group(test->second) == test->first_id && tab_group(test->third) == test->second_id;
                 g_print("%s %s reorder diagnostic: %s\n", test->overview ? "Overview" : "Header", test->members && test->plain ? "tab leaving group" : test->members && test->join ? "tab moving between groups" : test->join ? "tab joining group" : test->plain ? "group past plain tab" : test->members ? "group member" : "whole group", reordered && intact ? "PASS" : "FAIL");
                 if (!reordered || !intact) app->diagnostic_failed = true;
                 app->take_screenshot(*window, app->screenshot+".reordered.png"); break;
@@ -1208,10 +1590,10 @@ int main(int argc, char** argv) {
                 if (native) gtk_color_dialog_button_set_rgba(GTK_COLOR_DIALOG_BUTTON(picker),&color); else app->diagnostic_failed = true;
                 app->take_screenshot(*window, app->screenshot+".name-dialog.png");
                 g_signal_emit_by_name(adw_dialog_get_default_widget(dialog), "clicked");
-                window->workspace->toggle_group(window->current()->group_id); break;
+                window->workspace->toggle_group(tab_group(window->current())); break;
               }
               case 2: {
-                const bool created = app->state.groups.size() == 1 && app->state.groups.front().title == "Project Menu" && app->state.groups.front().color == "#e66100" && adw_tab_view_get_n_pages(window->tabs) == 4 && !window->current()->group_id.empty();
+                const bool created = app->state.groups.size() == 1 && app->state.groups.front().title == "Project Menu" && app->state.groups.front().color == "#e66100" && adw_tab_view_get_n_pages(window->tabs) == 4 && !tab_group(window->current()).empty();
                 g_print("Group creation from main menu diagnostic: %s\n", created ? "PASS" : "FAIL"); if (!created) app->diagnostic_failed = true;
                 auto* tile = window->workspace->strip_tab(test->first.get()); graphene_rect_t bounds;
                 if (!gtk_widget_compute_bounds(tile, GTK_WIDGET(window->window), &bounds)) { app->diagnostic_failed = true; window->close(); return G_SOURCE_REMOVE; }
@@ -1226,7 +1608,7 @@ int main(int argc, char** argv) {
                 auto* tile = window->workspace->strip_tab(test->first.get()); auto* popup = gtk_widget_get_last_child(tile);
                 const bool context = GTK_IS_POPOVER_MENU(popup) && gtk_widget_get_visible(popup);
                 g_print("Tab context menu diagnostic: %s\n", context ? "PASS" : "FAIL");
-                if (!context) { app->diagnostic_failed = true; window->close(); return G_SOURCE_REMOVE; }
+                if (!context) { app->take_screenshot(*window, app->screenshot+".context-failed.png"); app->diagnostic_failed = true; window->close(); return G_SOURCE_REMOVE; }
                 auto* item = menu_action(popup, "win.tab-group-new");
                 g_print("Group menu item diagnostic: %s\n", item ? "PASS" : "FAIL");
                 if (!item) { app->diagnostic_failed = true; window->close(); return G_SOURCE_REMOVE; }
@@ -1247,7 +1629,7 @@ int main(int argc, char** argv) {
                 g_signal_emit_by_name(adw_dialog_get_default_widget(dialog), "clicked"); break;
               }
               case 5: {
-                const bool created = app->state.groups.size() == 2 && !test->first->group_id.empty() && adw_tab_view_get_n_pages(window->tabs) == 4;
+                const bool created = app->state.groups.size() == 2 && !tab_group(test->first).empty() && adw_tab_view_get_n_pages(window->tabs) == 4;
                 g_print("Group creation from context menu diagnostic: %s\n", created ? "PASS" : "FAIL"); if (!created) app->diagnostic_failed = true;
                 app->take_screenshot(*window, app->screenshot+".created.png"); window->workspace->show_overview(true); break;
               }
@@ -1349,6 +1731,30 @@ int main(int argc, char** argv) {
             }
             return G_SOURCE_CONTINUE;
           }, test, +[](gpointer p) { delete static_cast<TabChromeTest*>(p); }); return G_SOURCE_REMOVE;
+        } else if (g_getenv("SELECT_FOR_FIGMA_TEST_NEW_FILE_ROUTING")) {
+          auto browser = window->open(Policy::new_tab_url);
+          const int count = adw_tab_view_get_n_pages(window->tabs);
+          for (int i = 0; i < 10; ++i) {
+            browser->OnOpenURLFromTab(nullptr, nullptr, Policy::new_tab_url, CEF_WOD_NEW_FOREGROUND_TAB, false);
+            browser->OnOpenURLFromTab(nullptr, nullptr, "https://www.figma.com/design/new", CEF_WOD_NEW_FOREGROUND_TAB, true);
+          }
+          const bool one = adw_tab_view_get_n_pages(window->tabs) == count;
+          g_print("Repeated creation popup diagnostic: %s\n", one ? "PASS" : "FAIL"); if (!one) app->diagnostic_failed = true;
+          window->native_home();
+          auto home = window->current();
+          const int before = adw_tab_view_get_n_pages(window->tabs);
+          for (int i = 0; i < 4; ++i)
+            home->OnOpenURLFromTab(nullptr, nullptr, "https://www.figma.com/design/new", CEF_WOD_NEW_FOREGROUND_TAB, true);
+          CefWindowInfo info; CefRefPtr<CefClient> client; CefBrowserSettings settings;
+          CefRefPtr<CefDictionaryValue> extra;
+          home->OnBeforePopup(nullptr, nullptr, 0, "https://www.figma.com/design/new", "", CEF_WOD_NEW_FOREGROUND_TAB, true, CefPopupFeatures(), info, client, settings, extra, nullptr);
+          const bool single = adw_tab_view_get_n_pages(window->tabs) == before + 1;
+          g_print("Home creation opens one document diagnostic: %s\n", single ? "PASS" : "FAIL"); if (!single) app->diagnostic_failed = true;
+          window->current()->url = "https://www.figma.com/design/created/Untitled";
+          home->OnOpenURLFromTab(nullptr, nullptr, "https://www.figma.com/design/new", CEF_WOD_NEW_FOREGROUND_TAB, true);
+          const bool next = adw_tab_view_get_n_pages(window->tabs) == before + 2;
+          g_print("Next intentional creation still opens a file diagnostic: %s\n", next ? "PASS" : "FAIL"); if (!next) app->diagnostic_failed = true;
+          window->close(); return G_SOURCE_REMOVE;
         } else if (g_getenv("SELECT_FOR_FIGMA_TEST_OVERVIEW_NEW_TAB")) {
           struct NewTabTest { Application* app; Window* window; CefRefPtr<Browser> previous; int step = 0; };
           window->open("https://www.figma.com/design/0");
@@ -1424,7 +1830,7 @@ int main(int argc, char** argv) {
           };
           auto* test = new TestGroups{app, window, "", browser_at(0), browser_at(1), browser_at(2), ""};
           test->id = window->workspace->create_group("Project Metro", test->first); window->workspace->assign(test->third, test->id);
-          const bool ordered = adw_tab_view_get_page_position(window->tabs, adw_tab_view_get_page(window->tabs, test->first->widget())) == 0 && adw_tab_view_get_page_position(window->tabs, adw_tab_view_get_page(window->tabs, test->third->widget())) == 1;
+          const bool ordered = adw_tab_view_get_page_position(window->tabs, window->page_for(test->first)) == 0 && adw_tab_view_get_page_position(window->tabs, window->page_for(test->third)) == 1;
           g_print("Group keyboard order diagnostic: %s\n", ordered ? "PASS" : "FAIL"); if (!ordered) app->diagnostic_failed = true;
           window->workspace->assign(test->third, ""); window->workspace->assign(test->second, test->id);
           window->workspace->activate(test->first); window->workspace->activate(test->second);
@@ -1488,7 +1894,7 @@ int main(int argc, char** argv) {
               case 5: {
                 const bool selected = test->window->current().get() == test->first.get() && !ui->overview_open();
                 g_print("Tab groups diagnostic: %s\n", selected ? "PASS" : "FAIL"); if (!selected) app->diagnostic_failed = true;
-                adw_tab_view_close_page(test->window->tabs, adw_tab_view_get_page(test->window->tabs, test->first->widget())); break;
+                adw_tab_view_close_page(test->window->tabs, test->window->page_for(test->first)); break;
               }
               case 6: {
                 test->window->native_home(); ui->toggle_group(test->id);

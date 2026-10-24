@@ -45,21 +45,36 @@ void finished(const SharedPaste& paste) {
   const std::string script = std::string(R"JS((() => {
     const items = )JS") + encoded + R"JS(;
     const transfer = new DataTransfer();
+    const hasImage = items.some(item => item.type.startsWith('image/'));
+    const hasFigma = items.some(item => item.type === 'application/x-figma');
     let text = '';
     for (const item of items) {
       const bytes = Uint8Array.from(atob(item.data), c => c.charCodeAt(0));
       if (item.type.startsWith('image/')) {
         transfer.items.add(new File([bytes], 'clipboard.' + (item.type === 'image/png' ? 'png' : item.type === 'image/jpeg' ? 'jpg' : 'svg'), {type: item.type}));
       } else {
-        const value = new TextDecoder().decode(bytes);
+        let value = new TextDecoder().decode(bytes);
+        // Some image clipboards also advertise an HTML <img> representation.
+        // Sending both makes editors import the same image twice. Keep rich
+        // text alongside the file, and preserve Figma's own object payloads.
+        if (item.type === 'text/html' && hasImage && !hasFigma) {
+          const html = new DOMParser().parseFromString(value, 'text/html');
+          if (html.querySelector('img,picture')) {
+            html.querySelectorAll('img,picture').forEach(image => image.remove());
+            value = html.body.innerHTML;
+            if (!html.body.textContent.trim()) continue;
+          }
+        }
         transfer.setData(item.type, value);
         if (item.type === 'text/plain') text = value;
       }
     }
     const target = document.activeElement || document.body;
+    const editable = target.isContentEditable || target.matches('input:not([readonly]):not([disabled]),textarea:not([readonly]):not([disabled])');
+    const before = target.isContentEditable ? target.innerHTML : target.value;
     const event = new ClipboardEvent('paste', {clipboardData: transfer, bubbles: true, cancelable: true, composed: true});
     target.dispatchEvent(event);
-    if (!event.defaultPrevented && (target.isContentEditable || target.matches('input:not([readonly]):not([disabled]),textarea:not([readonly]):not([disabled])'))) {
+    if (!event.defaultPrevented && editable && target === document.activeElement && target.isConnected && before === (target.isContentEditable ? target.innerHTML : target.value)) {
       document.execCommand('insertText', false, text);
     }
   })())JS";
@@ -98,8 +113,13 @@ void Clipboard::paste(Browser& browser, bool plain_text) {
   GdkClipboard* clipboard = gtk_widget_get_clipboard(browser.widget());
   GdkContentFormats* formats = gdk_clipboard_get_formats(clipboard);
   std::vector<std::string> mimes;
-  if (!plain_text) for (const char* mime : {"text/html", "image/png", "image/jpeg", "image/svg+xml", "application/x-figma"})
-    if (gdk_content_formats_contain_mime_type(formats, mime)) mimes.emplace_back(mime);
+  if (!plain_text) {
+    for (const char* mime : {"text/html", "application/x-figma"})
+      if (gdk_content_formats_contain_mime_type(formats, mime)) mimes.emplace_back(mime);
+    // Image formats are alternatives for one clipboard item, not separate files.
+    for (const char* mime : {"image/svg+xml", "image/png", "image/jpeg"})
+      if (gdk_content_formats_contain_mime_type(formats, mime)) { mimes.emplace_back(mime); break; }
+  }
   const bool text = gdk_content_formats_contain_gtype(formats, G_TYPE_STRING) ||
       gdk_content_formats_contain_mime_type(formats, "text/plain") || gdk_content_formats_contain_mime_type(formats, "text/plain;charset=utf-8");
   paste->pending = mimes.size() + (text ? 1 : 0);

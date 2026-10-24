@@ -2,9 +2,11 @@
 #include "application.hpp"
 #include "policy.hpp"
 #include "clipboard.hpp"
+#include "include/cef_drag_data.h"
 #include "cursor.hpp"
 #include "zane.hpp"
 #include "include/cef_parser.h"
+#include "include/cef_id_mappers.h"
 #include "include/wrapper/cef_helpers.h"
 #include <epoxy/egl.h>
 #include <algorithm>
@@ -44,6 +46,11 @@ int windows_key(guint key) {
     case GDK_KEY_Right: return 39; case GDK_KEY_Down: return 40;
     case GDK_KEY_Insert: return 45; case GDK_KEY_Delete: return 46;
     case GDK_KEY_Super_L: return 91; case GDK_KEY_Super_R: return 92;
+    case GDK_KEY_exclam: return '1'; case GDK_KEY_at: return '2';
+    case GDK_KEY_numbersign: return '3'; case GDK_KEY_dollar: return '4';
+    case GDK_KEY_percent: return '5'; case GDK_KEY_asciicircum: return '6';
+    case GDK_KEY_ampersand: return '7'; case GDK_KEY_asterisk: return '8';
+    case GDK_KEY_parenleft: return '9'; case GDK_KEY_parenright: return '0';
     case GDK_KEY_semicolon: case GDK_KEY_colon: return 186;
     case GDK_KEY_equal: case GDK_KEY_plus: return 187;
     case GDK_KEY_comma: case GDK_KEY_less: return 188;
@@ -149,7 +156,12 @@ Window* Browser::owner() const {
   GtkRoot* root = gtk_widget_get_root(overlay_);
   return root ? static_cast<Window*>(g_object_get_data(G_OBJECT(root), "window")) : nullptr;
 }
-void Browser::changed() { if (on_changed) on_changed(); else if (owner()) owner()->update(); }
+void Browser::changed() {
+  if (on_changed) on_changed();
+  else if (auto* window = owner()) {
+    for (auto& candidate : window->app.windows) if (!candidate->destroyed) candidate->update();
+  }
+}
 void Browser::refresh_zane() { if (zane_) zane_->refresh(); }
 void Browser::start() {
   if (loaded || creating_ || browser_ || closing || (owner() && (owner()->closing || owner()->destroyed))) return;
@@ -179,6 +191,7 @@ void Browser::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
   if (owner() && owner()->app.auth_test) g_print("Local browser created: popup=%s; Home=%s\n", is_auth_popup ? "yes" : "no", is_home ? "yes" : "no");
   if (owner()) g_application_hold(G_APPLICATION(owner()->app.gtk_app));
   if (closing) { browser_->GetHost()->CloseBrowser(true); return; }
+  browser_->GetHost()->SetZoomLevel(0);
   browser_->GetHost()->WasResized();
   set_visible(gtk_widget_get_mapped(area_));
   refresh_theme();
@@ -202,6 +215,7 @@ void Browser::OnBeforeClose(CefRefPtr<CefBrowser> source) {
 void Browser::detach_callbacks() { on_changed = nullptr; on_closed = nullptr; on_close_cancelled = nullptr; }
 void Browser::close() {
   if (closing) return;
+  end_page_drag(false); creation_popup_ = nullptr;
   if (zane_) zane_->stop();
   gtk_im_context_focus_out(im_); gtk_im_context_set_client_widget(im_, nullptr);
   closing = true;
@@ -209,6 +223,7 @@ void Browser::close() {
   else if (!loaded) { if (on_closed) on_closed(); else if (owner()) owner()->browser_closed(this); }
 }
 void Browser::navigate(const std::string& address) {
+  end_page_drag(false);
   url = address; gtk_widget_set_visible(error_page_, false);
   if (browser_) browser_->GetMainFrame()->LoadURL(address);
   else if (loaded || creating_) pending_navigation_ = address;
@@ -221,6 +236,7 @@ void Browser::reload() {
 void Browser::back() { if (browser_) browser_->GoBack(); }
 void Browser::forward() { if (browser_) browser_->GoForward(); }
 void Browser::set_visible(bool visible) {
+  if (!visible) end_page_drag(false);
   if (owner() && owner()->zane_account) visible=true;
   if (browser_) { browser_->GetHost()->WasHidden(!visible); if (visible) browser_->GetHost()->Invalidate(PET_VIEW); }
   if (browser_ && owner() && owner()->zane_account) browser_->GetHost()->WasResized();
@@ -303,7 +319,12 @@ void Browser::set_permissions() {
 }
 void Browser::GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) {
   const bool background=owner() && owner()->zane_account && !gtk_widget_get_mapped(area_);
-  rect = CefRect(0,0,background ? 1100 : std::max(1,gtk_widget_get_width(area_)),background ? 750 : std::max(1,gtk_widget_get_height(area_)));
+  auto* view = area_;
+  // Chromium requests a popup's viewport before GtkStack allocates its child.
+  // Use the allocated host so the initial document is not stuck at 1x1 pixels.
+  if (is_auth_popup && (gtk_widget_get_width(view) <= 1 || gtk_widget_get_height(view) <= 1))
+    if (auto* host = gtk_widget_get_parent(overlay_)) view = host;
+  rect = CefRect(0,0,background ? 1100 : std::max(1,gtk_widget_get_width(view)),background ? 750 : std::max(1,gtk_widget_get_height(view)));
 }
 bool Browser::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& info) {
   CefRect rect; GetViewRect(browser, rect);
@@ -475,6 +496,35 @@ void Browser::show_error(const std::string& title, const std::string& descriptio
   adw_status_page_set_description(ADW_STATUS_PAGE(error_page_), description.c_str());
   gtk_widget_set_visible(error_page_, true);
 }
+bool Browser::StartDragging(CefRefPtr<CefBrowser> source, CefRefPtr<CefDragData> data,
+    DragOperationsMask allowed, int, int) {
+  if (!owns(source) || closing || !drag_button_ || page_drag_) return false;
+  // Keep in-page layer drags in Chromium so custom data and trusted events survive.
+  page_drag_ = data->Clone(); page_drag_->ResetFileContents();
+  page_drag_ops_ = allowed; page_drag_operation_ = DRAG_OPERATION_NONE; page_drag_inside_ = true;
+  browser_->GetHost()->DragTargetDragEnter(page_drag_, mouse(GDK_BUTTON1_MASK), allowed);
+  browser_->GetHost()->DragTargetDragOver(mouse(GDK_BUTTON1_MASK), allowed);
+  return true;
+}
+void Browser::UpdateDragCursor(CefRefPtr<CefBrowser> source, DragOperation operation) {
+  if (owns(source) && page_drag_) {
+    page_drag_operation_ = operation;
+    gtk_widget_set_cursor_from_name(area_, operation == DRAG_OPERATION_NONE ? "no-drop" : operation == DRAG_OPERATION_COPY ? "copy" : "move");
+  }
+}
+void Browser::end_page_drag(bool drop) {
+  if (!page_drag_ || !browser_) return;
+  auto host = browser_->GetHost();
+  const auto operation = drop && page_drag_inside_ ? page_drag_operation_ : DRAG_OPERATION_NONE;
+  if (page_drag_inside_) {
+    if (operation != DRAG_OPERATION_NONE) host->DragTargetDrop(mouse());
+    else host->DragTargetDragLeave();
+  }
+  page_drag_ = nullptr; page_drag_inside_ = false; drag_button_ = 0;
+  host->DragSourceEndedAt(std::lround(mouse_x_), std::lround(mouse_y_), operation);
+  host->DragSourceSystemDragEnded();
+  gtk_widget_set_cursor_from_name(area_, "default");
+}
 void Browser::setup_input() {
   im_ = gtk_im_multicontext_new(); g_object_set_data(G_OBJECT(area_),"browser-im",im_); gtk_im_context_set_client_widget(im_, area_);
   g_signal_connect(im_, "commit", G_CALLBACK(+[](GtkIMContext*, const char* text, Browser* self) {
@@ -514,16 +564,29 @@ void Browser::setup_input() {
     gtk_im_context_focus_in(self->im_); if (self->browser_) self->browser_->GetHost()->SetFocus(true);
   }), this);
   g_signal_connect(focus, "leave", G_CALLBACK(+[](GtkEventControllerFocus*, Browser* self) {
+    self->paste_key_ = 0; self->end_page_drag(false);
     gtk_im_context_focus_out(self->im_); if (self->browser_) self->browser_->GetHost()->SetFocus(false);
   }), this);
   gtk_widget_add_controller(area_, focus);
   GtkEventController* motion = gtk_event_controller_motion_new();
   g_signal_connect(motion, "motion", G_CALLBACK(+[](GtkEventControllerMotion* c, double x, double y, Browser* self) {
     self->mouse_x_ = x; self->mouse_y_ = y;
-    if (self->browser_) self->browser_->GetHost()->SendMouseMoveEvent(self->mouse(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c))), false);
+    if (!self->browser_) return;
+    const auto event = self->mouse(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c)));
+    if (self->page_drag_) {
+      if (!self->page_drag_inside_) {
+        self->browser_->GetHost()->DragTargetDragEnter(self->page_drag_, event, self->page_drag_ops_);
+        self->page_drag_inside_ = true;
+      }
+      self->browser_->GetHost()->DragTargetDragOver(event, self->page_drag_ops_);
+    } else self->browser_->GetHost()->SendMouseMoveEvent(event, false);
   }), this);
   g_signal_connect(motion, "leave", G_CALLBACK(+[](GtkEventControllerMotion* c, Browser* self) {
-    if (self->browser_) self->browser_->GetHost()->SendMouseMoveEvent(self->mouse(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c))), true);
+    if (!self->browser_) return;
+    if (self->page_drag_) {
+      if (self->page_drag_inside_) self->browser_->GetHost()->DragTargetDragLeave();
+      self->page_drag_inside_ = false; self->page_drag_operation_ = DRAG_OPERATION_NONE;
+    } else self->browser_->GetHost()->SendMouseMoveEvent(self->mouse(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c))), true);
   }), this);
   gtk_widget_add_controller(area_, motion);
   GtkGesture* click = gtk_gesture_click_new(); gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
@@ -537,7 +600,8 @@ void Browser::setup_input() {
   }), this);
   g_signal_connect(click, "released", G_CALLBACK(+[](GtkGestureClick* c, int n, double x, double y, Browser* self) {
     self->mouse_x_ = x; self->mouse_y_ = y; const int button = self->drag_button_; self->drag_button_ = 0;
-    if (!self->browser_ || button > 3) return;
+    if (self->page_drag_) { self->end_page_drag(true); return; }
+    if (!self->browser_ || !button || button > 3) return;
     self->browser_->GetHost()->SendMouseClickEvent(self->mouse(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c))),
         button == 2 ? MBT_MIDDLE : button == 3 ? MBT_RIGHT : MBT_LEFT, true, std::min(n, 3));
   }), this);
@@ -552,6 +616,7 @@ void Browser::setup_input() {
   gtk_widget_add_controller(area_, scroll);
   GtkEventController* keys = gtk_event_controller_key_new();
   g_signal_connect(keys, "key-pressed", G_CALLBACK(+[](GtkEventControllerKey* c, guint key, guint code, GdkModifierType state, Browser* self) -> gboolean {
+    if (key == GDK_KEY_Escape && self->page_drag_) { self->end_page_drag(false); return true; }
     if ((state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) == GDK_CONTROL_MASK && gdk_keyval_to_lower(key) == GDK_KEY_t && self->owner()) {
       g_action_group_activate_action(G_ACTION_GROUP(self->owner()->window), "new-tab", nullptr); return true;
     }
@@ -562,6 +627,7 @@ void Browser::setup_input() {
     // properties) in the editor instead of treating them as native paste.
     const auto modifiers = state & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_ALT_MASK | GDK_SUPER_MASK);
     if (((modifiers == GDK_CONTROL_MASK || modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)) && gdk_keyval_to_lower(key) == GDK_KEY_v) || (modifiers == GDK_SHIFT_MASK && key == GDK_KEY_Insert)) {
+      self->paste_key_ = gdk_keyval_to_lower(key);
       Clipboard::paste(*self, (state & GDK_CONTROL_MASK) && (state & GDK_SHIFT_MASK)); return true;
     }
     if (self->zane_) self->zane_->key(key,state);
@@ -578,11 +644,57 @@ void Browser::setup_input() {
     return true;
   }), this);
   g_signal_connect(keys, "key-released", G_CALLBACK(+[](GtkEventControllerKey* c, guint key, guint code, GdkModifierType state, Browser* self) {
+    if (gdk_keyval_to_lower(key) == self->paste_key_) { self->paste_key_ = 0; return; }
     self->send_key(key, code, state, true);
     GdkEvent* event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(c));
     if (event) gtk_im_context_filter_keypress(self->im_, event);
   }), this);
   gtk_widget_add_controller(area_, keys);
+  auto* files = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+  gtk_drop_target_set_preload(files, true);
+  g_signal_connect(files, "enter", G_CALLBACK(+[](GtkDropTarget* target, double x, double y, Browser* self) -> GdkDragAction {
+    self->file_drag_hover_ = true; return self->drag_files(gtk_drop_target_get_value(target), x, y);
+  }), this);
+  g_signal_connect(files, "motion", G_CALLBACK(+[](GtkDropTarget* target, double x, double y, Browser* self) -> GdkDragAction {
+    return self->drag_files(gtk_drop_target_get_value(target), x, y);
+  }), this);
+  g_signal_connect(files, "notify::value", G_CALLBACK(+[](GtkDropTarget* target, GParamSpec*, Browser* self) {
+    if (self->file_drag_hover_) self->drag_files(gtk_drop_target_get_value(target), self->mouse_x_, self->mouse_y_);
+  }), this);
+  g_signal_connect(files, "leave", G_CALLBACK(+[](GtkDropTarget*, Browser* self) {
+    if (self->file_drag_entered_ && self->browser_) self->browser_->GetHost()->DragTargetDragLeave();
+    self->file_drag_hover_ = self->file_drag_entered_ = false;
+  }), this);
+  g_signal_connect(files, "drop", G_CALLBACK(+[](GtkDropTarget*, const GValue* value, double x, double y, Browser* self) -> gboolean {
+    const bool accepted = self->drag_files(value, x, y) && self->file_drag_entered_;
+    self->file_drag_hover_ = self->file_drag_entered_ = false;
+    if (accepted) {
+      gtk_widget_grab_focus(self->area_);
+      self->browser_->GetHost()->DragTargetDrop(self->mouse(GdkModifierType(0)));
+    }
+    return accepted;
+  }), this);
+  gtk_widget_add_controller(area_, GTK_EVENT_CONTROLLER(files));
+}
+GdkDragAction Browser::drag_files(const GValue* value, double x, double y) {
+  mouse_x_ = x; mouse_y_ = y;
+  if (!browser_ || closing) return GdkDragAction(0);
+  if (!value) return GDK_ACTION_COPY;
+  if (!G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) return GdkDragAction(0);
+  auto host = browser_->GetHost();
+  if (!file_drag_entered_) {
+    auto data = CefDragData::Create();
+    for (auto* item = gdk_file_list_get_files(static_cast<GdkFileList*>(g_value_get_boxed(value))); item; item = item->next) {
+      char* path = g_file_get_path(G_FILE(item->data));
+      if (path && g_file_test(path, G_FILE_TEST_IS_REGULAR)) data->AddFile(path, "");
+      g_free(path);
+    }
+    if (!data->IsFile()) return GdkDragAction(0);
+    host->DragTargetDragEnter(data, mouse(GdkModifierType(0)), DRAG_OPERATION_COPY);
+    file_drag_entered_ = true;
+  }
+  host->DragTargetDragOver(mouse(GdkModifierType(0)), DRAG_OPERATION_COPY);
+  return GDK_ACTION_COPY;
 }
 CefMouseEvent Browser::mouse(GdkModifierType state) {
   CefMouseEvent e; e.x = std::lround(mouse_x_); e.y = std::lround(mouse_y_); e.modifiers = modifiers(state); return e;
@@ -699,9 +811,12 @@ void Browser::OnAddressChange(CefRefPtr<CefBrowser> source, CefRefPtr<CefFrame> 
   }
   const std::string target = address;
   if (is_auth_popup && !target.empty() && target != "about:blank") auth_has_document_ = true;
-  if (!is_auth_popup && !Policy::is_new_tab(url) && Policy::is_file(target) && Policy::file_key(target) != Policy::file_key(url) && Policy::is_figma(url) && owner()) {
+  const bool redirect_commit = target == redirect_url_; redirect_url_.clear();
+  if (!is_auth_popup && !is_preview && Policy::is_file(target) && Policy::is_figma(url) && owner() &&
+      (is_home || (!redirect_commit && !Policy::is_new_tab(url) && Policy::file_key(target) != Policy::file_key(url)))) {
     if (owner()->zane_account) owner()->open(target); else owner()->app.open(target);
-    if (browser_ && browser_->CanGoBack()) browser_->GoBack();
+    if (is_home) navigate(Policy::home_url);
+    else if (browser_ && browser_->CanGoBack()) browser_->GoBack();
     else if (browser_) browser_->GetMainFrame()->LoadURL(url);
     return;
   }
@@ -709,7 +824,7 @@ void Browser::OnAddressChange(CefRefPtr<CefBrowser> source, CefRefPtr<CefFrame> 
   if (owner() && owner()->zane_account && Policy::is_sign_in(url)) gtk_window_present(owner()->window);
   // History API navigation does not produce OnLoadEnd. Attach to files
   // opened from Figma's in-page file browser as well as full navigations.
-  if (Policy::is_file(url) && !(owner() && owner()->zane_account)) { if (!zane_) zane_ = std::make_unique<Zane>(*this); zane_->ensure(frame); }
+  if (!is_preview && Policy::is_file(url) && !(owner() && owner()->zane_account)) { if (!zane_) zane_ = std::make_unique<Zane>(*this); zane_->ensure(frame); }
   else if (zane_) zane_->stop();
   set_permissions();
   refresh_theme();
@@ -719,6 +834,8 @@ void Browser::OnLoadEnd(CefRefPtr<CefBrowser> source, CefRefPtr<CefFrame> frame,
   if (!owns(source)) return;
   if (!frame->IsMain()) return;
   const std::string completed = frame->GetURL();
+  // Also clear any zoom remembered for this origin by an older app version.
+  source->GetHost()->SetZoomLevel(0);
   refresh_theme();
   if (owner() && owner()->zane_account) {
     if(owner()->app.render_test&&g_getenv("SELECT_FOR_FIGMA_TEST_ZANE_USER_MODE")&&completed.starts_with("data:text/html;base64,")) frame->ExecuteJavaScript(R"JS(
@@ -733,7 +850,7 @@ void Browser::OnLoadEnd(CefRefPtr<CefBrowser> source, CefRefPtr<CefFrame> frame,
     )JS","select-for-figma://diagnostic",1);
     Zane::refresh_account(*this);
   }
-  else if (Policy::is_file(completed) || (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_ZANE"))) {
+  else if (!is_preview && (Policy::is_file(completed) || (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_ZANE")))) {
     if (!zane_) zane_ = std::make_unique<Zane>(*this);
     zane_->install(frame);
   } else if (zane_) zane_->stop();
@@ -760,7 +877,7 @@ void Browser::OnLoadEnd(CefRefPtr<CefBrowser> source, CefRefPtr<CefFrame> frame,
     }, new CefRefPtr<Browser>(this));
   }
   if (status >= 400) show_error("Could Not Open Page", "Figma returned an error. Try again, or open another file.");
-  if (owner() && !owner()->zane_account && Policy::is_file(url)) { owner()->app.state.remember({url, name}); owner()->app.state.save(); owner()->refresh_home(); }
+  if (!is_preview && owner() && !owner()->zane_account && Policy::is_file(url)) { owner()->app.state.remember({url, name}); owner()->app.state.save(); owner()->refresh_home(); }
 }
 void Browser::schedule_auth_return(const std::string& completed) {
   if (auth_return_pending_ || closing) return;
@@ -830,8 +947,7 @@ bool Browser::OnConsoleMessage(CefRefPtr<CefBrowser> source_browser, cef_log_sev
     g_object_set_data(G_OBJECT(widget()),"native-cursor-pan-ok",GINT_TO_POINTER(passed));
     g_print("Native cursor stays anchored during canvas pan diagnostic: %s\n",passed ? "PASS" : "FAIL"); return true;
   }
-  if (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_COPY") && source.ToString() == "select-for-figma://clipboard") g_print("Clipboard script diagnostic: %s\n",message.ToString().c_str());
-  if (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT") && message.ToString().starts_with("select-input-check:")) {
+  if (owner() && owner()->app.render_test && (g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS") || g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_DRAG") || g_getenv("SELECT_FOR_FIGMA_TEST_EDITOR_INPUT") || g_getenv("SELECT_FOR_FIGMA_TEST_FILE_DROP") || g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) && message.ToString().starts_with("select-input-check:")) {
     const auto check=message.ToString().substr(19);const bool passed=check.ends_with(":PASS");
     g_print("%s diagnostic: %s\n",check.substr(0,check.size()-5).c_str(),passed?"PASS":"FAIL");
     if(!passed)owner()->app.diagnostic_failed=true;
@@ -839,6 +955,7 @@ bool Browser::OnConsoleMessage(CefRefPtr<CefBrowser> source_browser, cef_log_sev
     g_object_set_data(G_OBJECT(widget()),"input-checks",GINT_TO_POINTER(count+1));return true;
   }
   if (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT")) g_print("Keyboard fixture: %s\n",message.ToString().c_str());
+  if (owner() && owner()->app.render_test && g_getenv("SELECT_FOR_FIGMA_TEST_COPY") && source.ToString() == "select-for-figma://clipboard") g_print("Clipboard script diagnostic: %s\n",message.ToString().c_str());
   if (owner() && owner()->app.auth_test) g_print("Local fixture: %s\n", message.ToString().c_str());
   return false;
 }
@@ -872,8 +989,18 @@ bool Browser::OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefS
   callback->Continue(allowed ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DENY);
   return true;
 }
+bool Browser::OnChromeCommand(CefRefPtr<CefBrowser>, int command, cef_window_open_disposition_t) {
+  // Block browser zoom, including Ctrl-wheel fallback, while leaving Figma's
+  // own canvas wheel/keyboard handlers available in the renderer.
+  return command == cef_id_for_command_id_name("IDC_ZOOM_PLUS") ||
+    command == cef_id_for_command_id_name("IDC_ZOOM_MINUS") ||
+    command == cef_id_for_command_id_name("IDC_ZOOM_NORMAL");
+}
+
 bool Browser::route(const std::string& target, bool user_gesture, bool new_tab) {
   if (!owner()) return false;
+  if (is_preview && (Policy::is_figma(target) || target == "about:blank" || target.starts_with("blob:"))) return false;
+  if (new_tab && Policy::is_preview(target)) { owner()->open_preview(target); return true; }
   if (Policy::is_sign_in(target) || Policy::is_auth(target)) owner()->app.authentication_window=owner();
   if (owner()->app.auth_test && target.rfind("http://127.0.0.1:", 0) == 0) return false;
   if (owner()->app.render_test && target.rfind("data:text/html;base64,", 0) == 0) return false;
@@ -887,11 +1014,25 @@ bool Browser::route(const std::string& target, bool user_gesture, bool new_tab) 
   if (!auth.empty()) { owner()->app.open(target); return true; }
   if (is_auth_popup && Policy::is_figma(target)) return false;
   if (!normalized.empty()) {
+    // Home can report the same creation through several popup/navigation callbacks.
+    if ((new_tab || is_home) && Policy::is_new_tab(normalized) && !Policy::is_new_tab(url)) {
+      if (!creation_popup_ || creation_popup_->closing || !Policy::is_new_tab(creation_popup_->url))
+        creation_popup_ = owner()->open(normalized);
+      else if (normalized != creation_popup_->url && normalized != Policy::new_tab_url)
+        creation_popup_->navigate(normalized);
+      return true;
+    }
+    // Repeated popup notifications from the creation page must not create
+    // another browser that runs the same creation request again.
+    if (new_tab && Policy::is_new_tab(url) && Policy::is_new_tab(normalized)) {
+      if (normalized != url && normalized != Policy::new_tab_url) navigate(normalized);
+      return true;
+    }
     if (normalized != target) { if (owner()->zane_account) owner()->open(normalized); else owner()->app.open(normalized); return true; }
     if (new_tab && Policy::is_new_tab(url) && Policy::is_file(normalized)) {
       navigate(normalized); return true;
     }
-    if (new_tab || (!Policy::is_new_tab(url) && Policy::is_file(normalized) && Policy::file_key(normalized) != Policy::file_key(url))) {
+    if (new_tab || (is_home && Policy::is_new_tab(normalized)) || (!Policy::is_new_tab(url) && Policy::is_file(normalized) && Policy::file_key(normalized) != Policy::file_key(url))) {
       owner()->open(normalized); return true;
     }
     return false;
@@ -901,7 +1042,10 @@ bool Browser::route(const std::string& target, bool user_gesture, bool new_tab) 
   if (Policy::is_http(target)) { if (user_gesture) owner()->app.external(target); return true; }
   return true;
 }
-bool Browser::OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool) {
+bool Browser::OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) {
+  if (frame->IsMain() && is_redirect && Policy::is_figma(request->GetURL()) && !Policy::is_sign_in(request->GetURL())) {
+    redirect_url_ = request->GetURL(); return false;
+  }
   return frame->IsMain() && route(request->GetURL(), user_gesture, false);
 }
 bool Browser::OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString& target, cef_window_open_disposition_t, bool user_gesture) {
@@ -913,6 +1057,12 @@ bool Browser::OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, con
   if (!owner()) return true;
   const std::string address = target;
   if (owner()->app.auth_test) g_print("Local popup requested\n");
+  if (Policy::is_preview(address) || (!is_home && !is_auth_popup &&
+      (address.empty() || address == "about:blank" || address.starts_with("blob:")))) {
+    auto popup = owner()->open_preview(address, true);
+    client = popup; info.SetAsWindowless(0); info.shared_texture_enabled = !software_;
+    return false;
+  }
   if (Policy::is_sign_in(address) || address.empty() || address == "about:blank" ||
       (Policy::is_figma(address) && !Policy::is_file(address) && !Policy::is_new_tab(address)) ||
       (owner()->app.auth_test && address.rfind("http://127.0.0.1:", 0) == 0)) {

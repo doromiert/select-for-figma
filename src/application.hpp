@@ -1,6 +1,7 @@
 #pragma once
 #include <adwaita.h>
 #include "browser.hpp"
+#include "workspace-tab.hpp"
 #include "state.hpp"
 #include "keepassxc.hpp"
 #include "include/cef_request_context.h"
@@ -25,6 +26,11 @@ public:
   const bool zane_account;
   CefRefPtr<Browser> current() const;
   CefRefPtr<Browser> open(const std::string& url, bool activate = true, bool defer = false);
+  TabRef tab_for(CefRefPtr<Browser> browser) const;
+  TabRef current_tab() const;
+  AdwTabPage* page_for(CefRefPtr<Browser> browser) const;
+  TabRef copy_tab(TabRef source, const std::string& group_id);
+  CefRefPtr<Browser> open_preview(const std::string& url, bool chromium_popup = false);
   CefRefPtr<Browser> popup(const std::string& url);
   void update();
   void browser_closed(Browser* browser);
@@ -49,9 +55,9 @@ private:
   GtkWidget* tab_switcher_ = nullptr;
   GtkFlowBox* tab_switch_grid_ = nullptr;
   guint tab_switch_scroll_tick_ = 0;
-  std::vector<Browser*> tab_mru_;
-  std::vector<CefRefPtr<Browser>> tab_switch_order_;
-  CefRefPtr<Browser> tab_switch_origin_;
+  std::vector<WorkspaceTab*> tab_mru_;
+  std::vector<TabRef> tab_switch_order_;
+  TabRef tab_switch_origin_;
   size_t tab_switch_index_ = 0;
   GtkWidget* home_button_ = nullptr;
   GtkWidget* reload_ = nullptr;
@@ -67,11 +73,12 @@ private:
   CefRefPtr<Browser> auth_browser_;
   bool adding_page_ = false;
   bool finishing_tab_close_ = false;
-  bool refresh_after_auth_ = true;
   std::vector<CefRefPtr<Browser>> browsers_;
+  std::vector<TabRef> placements_;
+  mutable TabRef home_tab_;
   AdwTabPage* context_page_ = nullptr;
   void add_actions();
-  void attach(CefRefPtr<Browser> browser, bool activate);
+  TabRef attach(CefRefPtr<Browser> browser, bool activate);
   void rebuild_home();
   friend class Application;
   friend class WorkspaceTabs;

@@ -1,6 +1,6 @@
 #pragma once
 #include <adwaita.h>
-#include "browser.hpp"
+#include "workspace-tab.hpp"
 #include "state.hpp"
 #include <map>
 
@@ -10,6 +10,14 @@ public:
   explicit WorkspaceTabs(Window& window);
   ~WorkspaceTabs();
   static GtkWidget* thumbnail(CefRefPtr<Browser> browser, int width, int height);
+  static GtkWidget* thumbnail(TabRef tab, int width, int height) { return thumbnail(tab->browser, width, height); }
+  void activate(CefRefPtr<Browser> browser);
+  std::string create_group(const std::string& title, CefRefPtr<Browser> browser, const std::string& color = "");
+  void assign(CefRefPtr<Browser> browser, const std::string& id);
+  void name_dialog(CefRefPtr<Browser> browser, const std::string& id = "");
+  void name_dialog(std::nullptr_t, const std::string& id = "") { name_dialog(TabRef{}, id); }
+  GtkWidget* preview_button(Browser* browser) const;
+  GtkWidget* strip_tab(Browser* browser) const;
   GtkWidget* strip() const { return strip_; }
   GtkWidget* overview() const { return overview_; }
   GtkWidget* create_root(GtkWidget* workspace);
@@ -18,21 +26,21 @@ public:
   void update();
   void show_overview(bool visible);
   bool overview_open() const { return overview_open_; }
-  void activate(CefRefPtr<Browser> browser);
+  void activate(TabRef browser);
   void new_tab();
-  std::string create_group(const std::string& title, CefRefPtr<Browser> browser, const std::string& color = "");
-  void assign(CefRefPtr<Browser> browser, const std::string& id);
+  std::string create_group(const std::string& title, TabRef browser, const std::string& color = "");
+  void assign(TabRef browser, const std::string& id);
   void toggle_group(const std::string& id);
-  void name_dialog(CefRefPtr<Browser> browser, const std::string& id = "");
+  void name_dialog(TabRef browser, const std::string& id = "");
   void ungroup(const std::string& id);
   void color_dialog(const std::string& id);
   void expand_overview(const std::string& id);
   GtkWidget* group_button(const std::string& id) const;
-  GtkWidget* preview_button(Browser* browser) const;
+  GtkWidget* preview_button(WorkspaceTab* browser) const;
   double transition_progress() const;
   GtkWidget* transition_origin() const;
   double drop_progress() const;
-  GtkWidget* strip_tab(Browser* browser) const;
+  GtkWidget* strip_tab(WorkspaceTab* browser) const;
   void begin_drag(GtkWidget* tile);
   void hover_drag(GtkWidget* tile);
   void end_drag();
@@ -60,14 +68,14 @@ private:
   GtkWidget* home_card_ = nullptr;
   GtkWidget* new_tab_button_ = nullptr;
   std::vector<GtkWidget*> overview_tiles_;
-  std::map<Browser*, GtkWidget*> previews_, preview_buttons_;
-  std::map<Browser*, GtkWidget*> strip_tabs_;
-  CefRefPtr<Browser> pending_activation_;
+  std::map<WorkspaceTab*, GtkWidget*> previews_, preview_buttons_;
+  std::map<WorkspaceTab*, GtkWidget*> strip_tabs_;
+  TabRef pending_activation_;
   bool selecting_ = false, normalizing_ = false;
   bool zoom_from_new_tab_ = false;
   bool drag_ungroup_ = false;
   bool drag_in_overview_ = false, dropping_in_overview_ = false, settling_ = false;
-  CefRefPtr<Browser> dropping_browser_;
+  TabRef dropping_browser_;
   GdkPaintable* drag_image_ = nullptr;
   int drag_hotspot_x_ = 0, drag_hotspot_y_ = 0;
   struct DragPosition { GtkWidget* tile; graphene_point_t point; };
@@ -85,31 +93,31 @@ private:
   bool overview_open_ = false;
   std::map<std::string, GtkWidget*> group_buttons_, strip_groups_;
   std::string drag_group_, dropping_group_;
-  std::map<std::string, Browser*> last_group_tabs_;
-  Browser* last_current_ = nullptr;
+  std::map<std::string, WorkspaceTab*> last_group_tabs_;
+  WorkspaceTab* last_current_ = nullptr;
   std::string last_current_group_;
   SavedGroup* group(const std::string& id);
   GdkRGBA group_color(const std::string& id);
   void update_colors(const std::string& header_group);
   void expand_header(const std::string& id);
   void select_group(const std::string& id);
-  std::vector<CefRefPtr<Browser>> pages() const;
+  std::vector<TabRef> pages() const;
   void changed();
   void normalize_order();
   void rebuild_strip();
   void scroll_strip(int direction);
   void rebuild_overview();
   void dim_overview();
-  GtkWidget* tab(CefRefPtr<Browser> browser, bool preview);
-  void tab_menu(GtkWidget* parent, CefRefPtr<Browser> browser, double x, double y);
+  GtkWidget* tab(TabRef browser, bool preview);
+  void tab_menu(GtkWidget* parent, TabRef browser, double x, double y);
   void group_drop(GtkWidget* widget, const std::string& id);
-  void attach_drag(GtkWidget* source, GtkWidget* tile, CefRefPtr<Browser> browser = nullptr, const std::string& id = "");
-  bool drop_on(const GValue* value, GtkWidget* widget, double x, double y, CefRefPtr<Browser> destination, const std::string& target_id);
+  void attach_drag(GtkWidget* source, GtkWidget* tile, TabRef browser = nullptr, const std::string& id = "");
+  bool drop_on(const GValue* value, GtkWidget* widget, double x, double y, TabRef destination, const std::string& target_id);
   void attach_reorder_drop(GtkWidget* widget);
   void attach_window_drop(GtkWidget* widget);
-  void detach(CefRefPtr<Browser> browser, const std::string& id);
-  void receive(CefRefPtr<Browser> browser, const std::string& id, Window& origin, int position);
-  void prepare_drop(CefRefPtr<Browser> browser, GtkWidget* widget, double x, double y, const std::string& id = "");
+  void detach(TabRef browser, const std::string& id);
+  void receive(TabRef browser, const std::string& id, Window& origin, int position);
+  void prepare_drop(TabRef browser, GtkWidget* widget, double x, double y, const std::string& id = "");
   void group_menu(GtkWidget* parent, const std::string& id, double x, double y);
   void popup(GtkWidget* parent, GMenu* menu, double x, double y);
 };

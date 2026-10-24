@@ -41,7 +41,10 @@ bool Policy::is_auth(const std::string& url) {
   return (uri.host()=="www.google.com" || uri.host()=="google.com") && std::regex_search(uri.path(),transfer);
 }
 bool Policy::is_new_tab(const std::string& url) {
-  return is_figma(url) && Uri(url).path() == "/desktop_new_tab";
+  if (!is_figma(url)) return false;
+  const auto path = Uri(url).path();
+  static const std::regex creation("^/(file|design|board|proto|slides|deck|site|buzz|make)/new/?$");
+  return path == "/desktop_new_tab" || std::regex_match(path, creation);
 }
 bool Policy::allow_font_loopback(const std::string& requesting_origin, const std::string& page, bool enabled) {
   if (!enabled || !is_figma(page) || !is_figma(requesting_origin)) return false;
@@ -53,8 +56,13 @@ bool Policy::is_sign_in(const std::string& url) {
   if (is_auth(url)) return true;
   if (!is_figma(url)) return false;
   Uri uri(url);
-  static const std::regex paths("^/((login|signup|sso|oauth|app_auth|auth)(/|$)|api/start_google_sso(/|$))");
+  static const std::regex paths("^/((login|signup|sso|oauth|app_auth|auth|start_google_sso|finish_google_sso)(/|$)|api/start_google_sso(/|$))");
   return std::regex_search(uri.path(), paths);
+}
+bool Policy::is_preview(const std::string& url) {
+  if (!is_figma(url)) return false;
+  const auto path = Uri(url).path();
+  return path.starts_with("/proto/") && is_file(url);
 }
 bool Policy::is_file(const std::string& url) { return !file_key(url).empty(); }
 bool Policy::is_http(const std::string& url) {
@@ -66,7 +74,7 @@ bool Policy::is_http(const std::string& url) {
 std::string Policy::file_key(const std::string& url) {
   if (!is_figma(url)) return {};
   Uri uri(url); std::smatch match; std::string path = uri.path();
-  return std::regex_search(path, match, file_path) ? match[2].str() : "";
+  return std::regex_search(path, match, file_path) && match[2] != "new" ? match[2].str() : "";
 }
 std::string Policy::normalize(const std::string& url) {
   char* trimmed = g_strdup(url.c_str()); g_strstrip(trimmed);

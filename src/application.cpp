@@ -116,11 +116,11 @@ Application::Application() {
     {"win.new-tab", "<Primary>t"},
     {"win.open-link", "<Primary>o"}, {"win.home", "<Alt>Home"}, {"win.close-tab", "<Primary>w"},
     {"win.close-window", "<Primary><Shift>w"}, {"win.new-window", "<Primary>n"},
-    {"win.reload", "F5"}, {"win.hard-reload", "<Primary>F5"},
-    {"win.back", "<Alt>Left"}, {"win.forward", "<Alt>Right"}, {"win.overview", "F8"},
+    {"win.reload", "<Primary>F5"}, {"win.hard-reload", "<Primary><Shift>F5"},
+    {"win.back", "<Alt>Left"}, {"win.forward", "<Alt>Right"}, {"win.overview", "<Primary>F8"},
     {"win.copy-link", "<Primary><Shift>F8"}, {"win.preferences", "<Primary>comma"},
-    {"win.shortcuts", "F1"}, {"win.fullscreen", "F11"},
-    {"win.downloads", "F9"}, {"win.next-tab", "<Primary>Page_Down"}, {"win.previous-tab", "<Primary>Page_Up"},
+    {"win.shortcuts", "<Primary>F1"}, {"win.fullscreen", "<Primary>F11"},
+    {"win.downloads", "<Primary>F9"}, {"win.next-tab", "<Primary>Page_Down"}, {"win.previous-tab", "<Primary>Page_Up"},
   };
   for (const auto& s : shortcuts) { const char* accelerators[] = {s.shortcut, nullptr}; gtk_application_set_accels_for_action(GTK_APPLICATION(gtk_app), s.action, accelerators); }
 }
@@ -139,7 +139,12 @@ Window* Application::new_window(bool present) {
   const auto saved = state.tabs;
   auto instance = std::make_unique<Window>(*this);
   Window* window = instance.get(); windows.push_back(std::move(instance));
-  if (restore) for (const auto& tab : saved) window->open(tab.url, false, true)->group_id = tab.group_id;
+  std::set<std::string> restored;
+  if (restore) for (const auto& tab : saved) {
+    auto browser = window->open(tab.url, false, true);
+    auto placement = restored.insert(Policy::file_key(tab.url)).second ? window->tab_for(browser) : window->attach(browser, false);
+    placement->group_id = tab.group_id;
+  }
   window->update();
   if (present) gtk_window_present(window->window);
   return window;
@@ -170,7 +175,6 @@ void Application::open(const std::string& url) {
     if (authentication_window && !authentication_window->closing && !authentication_window->destroyed) win=authentication_window;
     authentication_window=nullptr;
     win->native_home();
-    win->refresh_after_auth_ = false;
     win->home_browser_->navigate(authentication);
     const auto browsers = win->browsers_;
     for (auto& browser : browsers) if (browser->is_auth_popup) browser->close();
@@ -185,21 +189,6 @@ void Application::open(const std::string& url) {
   if (Policy::is_sign_in(address)) {
     win->native_home(); if (auto home = win->current()) home->navigate(address); return;
   }
-  // Reuse an existing document across all windows, preserving its canvas state.
-  const std::string key = Policy::file_key(address);
-  for (auto& window : windows) if (!window->destroyed && window->zane_account==win->zane_account) {
-    for (auto& browser : window->browsers_) if (browser->url == address || (!key.empty() && Policy::file_key(browser->url) == key)) {
-      if (browser->is_home) window->native_home();
-      else {
-        adw_tab_view_set_selected_page(window->tabs, adw_tab_view_get_page(window->tabs, browser->widget()));
-        gtk_stack_set_visible_child_name(GTK_STACK(window->content_), "documents");
-      }
-      if (browser->url != address) browser->navigate(address);
-      window->update();
-      window->workspace->show_overview(false);
-      gtk_window_present(window->window); return;
-    }
-  }
   win->open(address); gtk_window_present(win->window);
 }
 void Application::queue_save() {
@@ -212,7 +201,7 @@ bool Application::group_in_use(const std::string& id) const {
   for (const auto& window : windows) if (!window->destroyed && !window->closing)
     for (int i = 0; i < adw_tab_view_get_n_pages(window->tabs); ++i) {
       auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(window->tabs,i))),"browser"));
-      if (browser && !browser->closing && browser->group_id == id) return true;
+      if (browser && !browser->closing && workspace_tab(adw_tab_view_get_nth_page(window->tabs,i))->group_id == id) return true;
     }
   return false;
 }
@@ -232,7 +221,7 @@ void Application::persist() {
     for (int i = 0; i < adw_tab_view_get_n_pages(window->tabs); ++i) {
       AdwTabPage* page = adw_tab_view_get_nth_page(window->tabs, i);
       auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"));
-      if (browser && Policy::is_file(browser->url)) result.push_back({browser->url, browser->name, browser->group_id});
+      if (browser && !browser->is_preview && Policy::is_file(browser->url)) result.push_back({browser->url, browser->name, workspace_tab(page)->group_id});
     }
   }
   state.tabs = std::move(result);
@@ -303,7 +292,7 @@ Window::Window(Application& application, bool account) : app(application), zane_
   gtk_accessible_update_property(GTK_ACCESSIBLE(home_button_), GTK_ACCESSIBLE_PROPERTY_LABEL, "Home", -1);
   gtk_actionable_set_action_name(GTK_ACTIONABLE(home_button_), "win.home");
   gtk_box_append(GTK_BOX(header_row), home_button_);
-  reload_ = icon_button("view-refresh-symbolic", "Reload (Ctrl+R)", "win.reload");
+  reload_ = icon_button("view-refresh-symbolic", "Reload (Ctrl+F5)", "win.reload");
   gtk_box_append(GTK_BOX(header_row), reload_);
   title_ = ADW_WINDOW_TITLE(adw_window_title_new("Select for Figma", ""));
   workspace = std::make_unique<WorkspaceTabs>(*this);
@@ -399,6 +388,7 @@ Window::Window(Application& application, bool account) : app(application), zane_
   g_object_set_data(G_OBJECT(window), "tab-switcher-keys", switcher_keys);
   g_signal_connect(window, "notify::is-active", G_CALLBACK(+[](GObject*, GParamSpec*, Window* self) {
     if (!gtk_window_is_active(self->window)) self->finish_tab_cycle(false);
+    else if (auto tab = self->current_tab()) tab->mount();
   }), this);
   auto* switcher_outside = gtk_gesture_click_new();
   gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(switcher_outside), GTK_PHASE_CAPTURE);
@@ -418,23 +408,33 @@ Window::Window(Application& application, bool account) : app(application), zane_
   g_value_unset(&value); adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window), breakpoint);
   add_actions();
   GMenu* tab_menu = g_menu_new();
-  section(tab_menu, {{"Copy Link", "win.tab-copy"}, {"Reload", "win.tab-reload"}, {"Move to New Window", "win.tab-detach"}});
+  section(tab_menu, {{"Copy Link", "win.tab-copy"}, {"Reload", "win.tab-reload"}, {"Duplicate Tab", "win.tab-duplicate"}, {"Move to New Window", "win.tab-detach"}});
   section(tab_menu, {{"Close Tab", "win.tab-close"}, {"Close Other Tabs", "win.tab-close-others"}});
   adw_tab_view_set_menu_model(tabs, G_MENU_MODEL(tab_menu)); g_object_unref(tab_menu);
   g_signal_connect(tabs, "setup-menu", G_CALLBACK(+[](AdwTabView*, AdwTabPage* page, Window* self) {
     self->context_page_ = page;
     const bool enabled = page != nullptr;
-    for (const auto* name : {"tab-copy", "tab-reload", "tab-detach", "tab-close", "tab-close-others"}) set_enabled(self->window, name, enabled);
+    for (const auto* name : {"tab-copy", "tab-reload", "tab-duplicate", "tab-detach", "tab-close", "tab-close-others"}) set_enabled(self->window, name, enabled);
   }), this);
   g_signal_connect(tabs, "close-page", G_CALLBACK(+[](AdwTabView*, AdwTabPage* page, Window* self) -> gboolean {
+    if (self->finishing_tab_close_) { adw_tab_view_close_page_finish(self->tabs, page, true); return true; }
     auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"));
-    if (browser) browser->close(); else adw_tab_view_close_page_finish(self->tabs, page, true);
+    if (browser) {
+      TabRef other;
+      for (auto& window : self->app.windows) if (!window->destroyed)
+        for (const auto& tab : window->placements_) if (tab.get() != workspace_tab(page) && tab->browser.get() == browser) { other = tab; break; }
+      if (other) {
+        if (gtk_widget_get_parent(browser->widget()) == adw_tab_page_get_child(page)) other->mount();
+        adw_tab_view_close_page_finish(self->tabs, page, true);
+      } else browser->close();
+    } else adw_tab_view_close_page_finish(self->tabs, page, true);
     return true;
   }), this);
   g_signal_connect(tabs, "notify::selected-page", G_CALLBACK(+[](GObject*, GParamSpec*, Window* self) {
     if (self->adding_page_ || self->closing) return;
     if (self->finishing_tab_close_ && !std::strcmp(gtk_stack_get_visible_child_name(GTK_STACK(self->content_)), "home")) { self->update(); return; }
     if (adw_tab_view_get_selected_page(self->tabs)) gtk_stack_set_visible_child_name(GTK_STACK(self->content_), "documents");
+    if (auto tab = self->current_tab()) tab->mount();
     if (auto browser = self->current()) {
       if (!browser->loaded && self->app.cef_ready) browser->start();
       gtk_widget_grab_focus(browser->surface());
@@ -442,6 +442,10 @@ Window::Window(Application& application, bool account) : app(application), zane_
     self->update();
   }), this);
   g_signal_connect(tabs, "page-attached", G_CALLBACK(+[](AdwTabView*, AdwTabPage* page, int, Window* self) {
+    if (auto* tab = workspace_tab(page)) {
+      self->placements_.push_back(tab);
+      if (!gtk_widget_get_parent(tab->browser->widget())) tab->mount();
+    }
     auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"));
     if (browser && std::none_of(self->browsers_.begin(), self->browsers_.end(), [browser](const auto& b) { return b.get() == browser; })) {
       self->browsers_.push_back(browser); browser->detach_callbacks();
@@ -451,7 +455,11 @@ Window::Window(Application& application, bool account) : app(application), zane_
   g_signal_connect(tabs, "page-detached", G_CALLBACK(+[](AdwTabView*, AdwTabPage* page, int, Window* self) {
     auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"));
     if (self->context_page_ == page) self->context_page_ = nullptr;
-    if (browser) self->browsers_.erase(std::remove_if(self->browsers_.begin(), self->browsers_.end(), [browser](const auto& b) { return b.get() == browser; }), self->browsers_.end());
+    TabRef detached = workspace_tab(page);
+    std::erase_if(self->placements_, [&](const auto& tab) { return tab == detached; });
+    const bool retained = std::any_of(self->placements_.begin(), self->placements_.end(), [&](const auto& tab) { return tab->browser.get() == browser; });
+    if (browser && !retained) std::erase_if(self->browsers_, [browser](const auto& b) { return b.get() == browser; });
+    if (self->closing && self->browsers_.empty()) { self->destroyed = true; gtk_window_destroy(self->window); return; }
     if (!self->closing && !adw_tab_view_get_n_pages(self->tabs)) self->native_home();
     else self->update();
   }), this);
@@ -481,13 +489,37 @@ CefRefPtr<Browser> Window::current() const {
   AdwTabPage* page = adw_tab_view_get_selected_page(tabs);
   return page ? static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser")) : nullptr;
 }
-void Window::attach(CefRefPtr<Browser> browser, bool activate) {
+TabRef Window::tab_for(CefRefPtr<Browser> browser) const {
+  if (!browser) return nullptr;
+  if (browser->is_home) {
+    if (!home_tab_ || home_tab_->browser != browser) home_tab_ = new WorkspaceTab(browser);
+    return home_tab_;
+  }
+  if (auto* selected = workspace_tab(adw_tab_view_get_selected_page(tabs)); selected && selected->browser == browser) return selected;
+  for (const auto& tab : placements_) if (tab->browser == browser) return tab;
+  return nullptr;
+}
+TabRef Window::current_tab() const { return tab_for(current()); }
+AdwTabPage* Window::page_for(CefRefPtr<Browser> browser) const {
+  auto tab = tab_for(browser);
+  return tab && !tab->is_home ? adw_tab_view_get_page(tabs, tab->widget()) : nullptr;
+}
+TabRef Window::copy_tab(TabRef source, const std::string& group_id) {
+  if (!source || source->closing || source->is_home) return nullptr;
+  auto copy = attach(source->browser, false); copy->group_id = group_id;
+  update(); return copy;
+}
+TabRef Window::attach(CefRefPtr<Browser> browser, bool activate) {
   adding_page_ = true;
-  AdwTabPage* page = adw_tab_view_append(tabs, browser->widget());
+  TabRef tab = new WorkspaceTab(browser);
+  AdwTabPage* page = adw_tab_view_append(tabs, tab->widget());
+  // The page retains its placement during the gap between transfer signals.
+  g_object_set_data_full(G_OBJECT(page), "workspace-tab-ref", new TabRef(tab), +[](gpointer data) { delete static_cast<TabRef*>(data); });
   adding_page_ = false;
   adw_tab_page_set_title(page, browser->name.c_str()); adw_tab_page_set_tooltip(page, browser->name.c_str());
   adw_tab_page_set_icon(page, nullptr);
-  if (activate) { adw_tab_view_set_selected_page(tabs, page); gtk_stack_set_visible_child_name(GTK_STACK(content_), "documents"); }
+  if (activate) { tab->mount(); adw_tab_view_set_selected_page(tabs, page); gtk_stack_set_visible_child_name(GTK_STACK(content_), "documents"); }
+  return tab;
 }
 CefRefPtr<Browser> Window::open(const std::string& url, bool activate, bool defer) {
   if (Policy::is_figma(url) && !Policy::is_file(url) && !Policy::is_new_tab(url)) {
@@ -495,22 +527,58 @@ CefRefPtr<Browser> Window::open(const std::string& url, bool activate, bool defe
     if (home_browser_->url != url) home_browser_->navigate(url);
     return home_browser_;
   }
+  std::string context;
+  if (activate && Policy::is_file(url)) {
+    auto current = current_tab();
+    if (current && !current->is_home) for (const auto& group : app.state.groups)
+      if (group.id == current->group_id && !group.collapsed) { context = group.id; break; }
+  }
   if (activate) workspace->show_overview(false);
   const std::string key = Policy::file_key(url);
-  for (auto& b : browsers_) if (!Policy::is_new_tab(url) && (b->url == url || (!key.empty() && Policy::file_key(b->url) == key))) {
-    if (activate) {
-      if (b->is_home) native_home();
-      else { adw_tab_view_set_selected_page(tabs, adw_tab_view_get_page(tabs, b->widget())); gtk_stack_set_visible_child_name(GTK_STACK(content_), "documents"); }
-    }
-    update();
-    return b;
+  const auto matches = [&](const auto& browser) {
+    return !browser->closing && !browser->is_auth_popup && !browser->is_preview &&
+      (browser->url == url || (!key.empty() && Policy::file_key(browser->url) == key));
+  };
+  CefRefPtr<Browser> browser;
+  if (!Policy::is_new_tab(url)) {
+    for (const auto& candidate : browsers_) if (matches(candidate)) { browser = candidate; break; }
+    if (!browser && !key.empty()) for (const auto& window : app.windows)
+      if (!window->closing && !window->destroyed && window->zane_account == zane_account)
+        for (const auto& candidate : window->browsers_) if (matches(candidate)) { browser = candidate; break; }
   }
-  CefRefPtr<Browser> browser = new Browser(url, app.software);
+  if (browser) {
+    auto placement = tab_for(browser);
+    if (activate && !key.empty() && placement && placement->group_id != context) {
+      placement = nullptr;
+      for (const auto& tab : placements_) if (tab->browser == browser && tab->group_id == context) { placement = tab; break; }
+    }
+    if (!placement) { placement = attach(browser, false); placement->group_id = context; }
+    if (activate) {
+      if (browser->is_home) native_home();
+      else workspace->activate(placement);
+      if (!key.empty() && browser->url != url) browser->navigate(url);
+    }
+    update(); return browser;
+  }
+  browser = new Browser(url, app.software);
   if (Policy::is_new_tab(url)) browser->name = "New File";
-  attach(browser, activate);
+  auto placement = attach(browser, false); placement->group_id = context;
+  if (activate) workspace->activate(placement);
   if (!defer && app.cef_ready && gtk_widget_get_mapped(browser->surface())) browser->start();
   update(); return browser;
 }
+
+CefRefPtr<Browser> Window::open_preview(const std::string& url, bool chromium_popup) {
+  auto* window = app.new_window(false);
+  CefRefPtr<Browser> preview = new Browser(url.empty() ? "about:blank" : url, app.software);
+  preview->is_preview = true;
+  // Chromium must create window.open children to preserve opener and blob URLs.
+  preview->loaded = chromium_popup;
+  window->attach(preview, true);
+  gtk_window_present(window->window);
+  return preview;
+}
+
 CefRefPtr<Browser> Window::popup(const std::string& url) {
   CefRefPtr<Browser> popup = new Browser(url, app.software);
   popup->loaded = true; popup->is_auth_popup = true; popup->is_home = true;
@@ -524,13 +592,14 @@ CefRefPtr<Browser> Window::popup(const std::string& url) {
 void Window::update() {
   if (destroyed) return;
   auto browser = current();
-  std::erase_if(tab_mru_, [&](Browser* tab) {
-    return std::none_of(browsers_.begin(), browsers_.end(), [&](const auto& b) { return b.get() == tab && !b->closing && !b->is_auth_popup; });
+  std::erase_if(tab_mru_, [&](WorkspaceTab* tab) {
+    return std::none_of(placements_.begin(), placements_.end(), [&](const auto& b) { return b.get() == tab && !b->closing; }) && (!home_tab_ || home_tab_.get() != tab);
   });
-  if (browser && !browser->closing && !browser->is_auth_popup && (tab_mru_.empty() || tab_mru_.front() != browser.get())) {
-    std::erase(tab_mru_, browser.get()); tab_mru_.insert(tab_mru_.begin(), browser.get());
+  auto placement = current_tab();
+  if (placement && !placement->closing && !placement->browser->is_auth_popup && (tab_mru_.empty() || tab_mru_.front() != placement.get())) {
+    std::erase(tab_mru_, placement.get()); tab_mru_.insert(tab_mru_.begin(), placement.get());
   }
-  if (!tab_switch_order_.empty() && (browser != tab_switch_origin_ || std::any_of(tab_switch_order_.begin(), tab_switch_order_.end(), [this](const auto& b) { return b->closing || b->owner() != this; }))) finish_tab_cycle(false);
+  if (!tab_switch_order_.empty() && (placement != tab_switch_origin_ || std::any_of(tab_switch_order_.begin(), tab_switch_order_.end(), [this](const auto& b) { return b->closing || b->owner() != this; }))) finish_tab_cycle(false);
   const char* title = browser && !browser->is_home ? browser->name.c_str() : "Select for Figma";
   adw_window_title_set_title(title_, title); gtk_window_set_title(window, zane_account ? "Zane Account — Select for Figma" : title);
   adw_window_title_set_subtitle(title_, browser && browser->loading ? "Loading…" : "");
@@ -545,9 +614,9 @@ void Window::update() {
   else gtk_widget_remove_css_class(tab_bar_, "home-active");
   gtk_stack_set_visible_child_name(GTK_STACK(header_content_), adw_tab_view_get_n_pages(tabs) && gtk_widget_get_width(GTK_WIDGET(window)) > 600 ? "tabs" : "title");
   gtk_widget_set_visible(reload_, browser != nullptr);
-  for (auto& b : browsers_) {
-    if (b->is_home) continue;
-    AdwTabPage* page = adw_tab_view_get_page(tabs, b->widget());
+  for (auto& tab : placements_) {
+    auto b = tab->browser;
+    AdwTabPage* page = adw_tab_view_get_page(tabs, tab->widget());
     if (!page) continue;
     adw_tab_page_set_title(page, b->name.c_str()); adw_tab_page_set_tooltip(page, b->name.c_str());
     adw_tab_page_set_loading(page, b->loading);
@@ -570,22 +639,8 @@ void Window::browser_closed(Browser* browser) {
     if (auth_browser_) gtk_stack_set_visible_child(GTK_STACK(home_), auth_browser_->widget());
     else if (home_browser_) {
       gtk_stack_set_visible_child(GTK_STACK(home_), home_browser_->widget());
-      // The opener was hidden during sign-in, so refresh its session after the
-      // popup has finished running its callback and actually closed.
-      if (!closing && refresh_after_auth_) {
-        struct Refresh { CefRefPtr<Browser> home; std::string url; };
-        // Allow queued postMessage events to reach the opener before reloading it.
-        g_timeout_add_full(G_PRIORITY_DEFAULT, 250, +[](gpointer p) -> gboolean {
-          auto* refresh = static_cast<Refresh*>(p); auto home = refresh->home;
-          auto* owner = home->owner();
-          if (owner && !owner->closing && !owner->auth_browser_ && !home->closing && home->url == refresh->url) {
-            if (owner->app.auth_test || !Policy::is_sign_in(home->url)) home->reload();
-            else home->navigate(Policy::home_url);
-          }
-          return G_SOURCE_REMOVE;
-        }, new Refresh{home_browser_, home_browser_->url}, +[](gpointer p) { delete static_cast<Refresh*>(p); });
-      }
-      refresh_after_auth_ = true;
+      // Figma's opener exchanges the Google result for a session asynchronously.
+      // Reloading here can abort that exchange after the account is selected.
     }
   }
   if (browser == home_browser_.get()) {
@@ -593,12 +648,20 @@ void Window::browser_closed(Browser* browser) {
     browsers_.erase(std::remove_if(browsers_.begin(), browsers_.end(), [browser](const auto& b) { return b.get() == browser; }), browsers_.end());
     home_browser_ = nullptr;
   }
-  AdwTabPage* page = browser->is_home ? nullptr : adw_tab_view_get_page(tabs, browser->widget());
-  if (page) {
-    if (!browser->closing) adw_tab_view_close_page(tabs, page);
-    else { finishing_tab_close_ = true; adw_tab_view_close_page_finish(tabs, page, true); finishing_tab_close_ = false; }
+  if (!browser->is_home) {
+    for (auto& candidate : app.windows) if (!candidate->destroyed) {
+      auto placements = candidate->placements_;
+      for (const auto& tab : placements) if (tab->browser.get() == browser) {
+        auto* page = adw_tab_view_get_page(candidate->tabs, tab->widget());
+        candidate->finishing_tab_close_ = true;
+        if (browser->closing) adw_tab_view_close_page_finish(candidate->tabs, page, true);
+        else adw_tab_view_close_page(candidate->tabs, page);
+        candidate->finishing_tab_close_ = false;
+      }
+    }
   }
-  if (closing && browsers_.empty()) {
+  if (browser->is_preview && !closing && adw_tab_view_get_n_pages(tabs) == 0) close();
+  if (!destroyed && closing && browsers_.empty()) {
     destroyed = true; gtk_window_destroy(window);
   } else update();
 }
@@ -611,12 +674,13 @@ void Window::finish_auth(Browser* browser) {
 void Window::close() {
   if (closing || destroyed) return;
   persist(); closing = true;
-  auto copy = browsers_;
-  for (auto& browser : copy) {
-    if (browser->is_home) { browser->close(); continue; }
-    AdwTabPage* page = adw_tab_view_get_page(tabs, browser->widget());
+  auto placements = placements_;
+  for (const auto& tab : placements) {
+    auto* page = adw_tab_view_get_page(tabs, tab->widget());
     if (page) adw_tab_view_close_page(tabs, page);
   }
+  auto copy = browsers_;
+  for (auto& browser : copy) if (browser->is_home) browser->close();
   if (!zane_account && std::none_of(app.windows.begin(),app.windows.end(),[](const auto& window){return !window->zane_account && !window->closing && !window->destroyed;})) {
     for (auto& window : app.windows) if (window->zane_account) window->close();
   }
@@ -626,9 +690,9 @@ void Window::toast(const std::string& message) { if (!destroyed) adw_toast_overl
 void Window::cycle_tabs(int direction) {
   if (closing || destroyed) return;
   if (tab_switch_order_.empty()) {
-    if (home_browser_ && !home_browser_->closing) tab_switch_order_.push_back(home_browser_);
+    if (home_browser_ && !home_browser_->closing) tab_switch_order_.push_back(tab_for(home_browser_));
     for (int i = 0; i < adw_tab_view_get_n_pages(tabs); ++i) {
-      auto* tab = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(adw_tab_view_get_nth_page(tabs, i))), "browser"));
+      auto* tab = workspace_tab(adw_tab_view_get_nth_page(tabs, i));
       if (tab && !tab->closing) tab_switch_order_.push_back(tab);
     }
     if (tab_switch_order_.size() < 2) { tab_switch_order_.clear(); return; }
@@ -636,7 +700,7 @@ void Window::cycle_tabs(int direction) {
     if (app.state.tab_switcher_mru) std::stable_sort(tab_switch_order_.begin(), tab_switch_order_.end(), [this](const auto& a, const auto& b) {
       return std::find(tab_mru_.begin(), tab_mru_.end(), a.get()) < std::find(tab_mru_.begin(), tab_mru_.end(), b.get());
     });
-    tab_switch_origin_ = current();
+    tab_switch_origin_ = current_tab();
     auto selected = std::find(tab_switch_order_.begin(), tab_switch_order_.end(), tab_switch_origin_);
     tab_switch_index_ = selected == tab_switch_order_.end() ? 0 : selected-tab_switch_order_.begin();
     gtk_flow_box_remove_all(tab_switch_grid_);
@@ -725,7 +789,7 @@ void Window::add_actions() {
     const int index = adw_tab_view_get_page_position(w->tabs, adw_tab_view_get_selected_page(w->tabs));
     const int direction = !std::strcmp(g_action_get_name(G_ACTION(action)), "next-tab") ? 1 : -1;
     auto* page = adw_tab_view_get_nth_page(w->tabs, (index+direction+count)%count);
-    w->workspace->activate(static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser")));
+    w->workspace->activate(TabRef(workspace_tab(page)));
   }), this);
   action(map, "overview", G_CALLBACK(+[](GSimpleAction*, GVariant*, Window* w) { w->workspace->show_overview(!w->workspace->overview_open()); }), this);
   action(map, "copy-link", G_CALLBACK(+[](GSimpleAction*, GVariant*, Window* w) {
@@ -744,10 +808,21 @@ void Window::add_actions() {
     auto* b = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(w->context_page_)), "browser"));
     if (b) { gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(w->window)), b->url.c_str()); w->toast("Link copied"); }
   }), this);
+  action(map, "tab-duplicate", G_CALLBACK(+[](GSimpleAction*, GVariant*, Window* w) {
+    if (auto* source = workspace_tab(w->context_page_)) w->workspace->activate(w->copy_tab(source, source->group_id));
+  }), this);
+  GSimpleAction* copy_group = g_simple_action_new("tab-group-copy", G_VARIANT_TYPE_STRING);
+  g_signal_connect(copy_group, "activate", G_CALLBACK(+[](GSimpleAction*, GVariant* value, Window* w) {
+    if (auto* source = workspace_tab(w->context_page_)) {
+      const std::string id = g_variant_get_string(value, nullptr);
+      if (!id.empty() && std::none_of(w->app.state.groups.begin(), w->app.state.groups.end(), [&](const auto& group) { return group.id == id; })) return;
+      w->workspace->activate(w->copy_tab(source, id));
+    }
+  }), this);
+  g_action_map_add_action(map, G_ACTION(copy_group)); g_object_unref(copy_group);
   action(map, "tab-group-new", G_CALLBACK(+[](GSimpleAction*, GVariant*, Window* w) {
     if (!w->context_page_) return;
-    auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(w->context_page_)), "browser"));
-    w->workspace->name_dialog(browser);
+    w->workspace->name_dialog(TabRef(workspace_tab(w->context_page_)));
   }), this);
   for (const auto* name : {"tab-group-move", "group-rename", "group-color", "group-toggle", "group-ungroup"}) {
     GSimpleAction* a = g_simple_action_new(name, G_VARIANT_TYPE_STRING);
@@ -759,8 +834,7 @@ void Window::add_actions() {
       else if (name == "group-toggle") w->workspace->toggle_group(id);
       else if (name == "group-ungroup") w->workspace->ungroup(id);
       else if (w->context_page_) {
-        auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(w->context_page_)), "browser"));
-        w->workspace->assign(browser, id);
+        w->workspace->assign(TabRef(workspace_tab(w->context_page_)), id);
       }
     }), this);
     g_action_map_add_action(map, G_ACTION(a)); g_object_unref(a);

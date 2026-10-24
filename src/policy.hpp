@@ -9,6 +9,7 @@ bool allow_font_loopback(const std::string& requesting_origin, const std::string
 bool is_figma(const std::string& url);
 bool is_auth(const std::string& url);
 bool is_sign_in(const std::string& url);
+bool is_preview(const std::string& url);
 bool is_file(const std::string& url);
 bool is_http(const std::string& url);
 std::string normalize(const std::string& url);

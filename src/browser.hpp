@@ -21,14 +21,15 @@ class Browser final : public CefClient,
                       public CefDownloadHandler,
                       public CefContextMenuHandler,
                       public CefJSDialogHandler,
-                      public CefPermissionHandler {
+                      public CefPermissionHandler,
+                      public CefCommandHandler,
+                      public CefKeyboardHandler {
 public:
   explicit Browser(std::string url, bool software = false);
   GtkWidget* widget() const { return overlay_; }
   GtkWidget* surface() const { return area_; }
   std::string url;
   std::string name;
-  std::string group_id;
   GdkPaintable* thumbnail();
   GdkTexture* account_frame() const;
   bool loading = false;
@@ -37,6 +38,7 @@ public:
   bool gpu_frames = false;
   bool custom_cursor_seen = false;
   bool is_auth_popup = false;
+  bool is_preview = false;
   bool is_home = false;
   void start();
   void navigate(const std::string& address);
@@ -68,6 +70,11 @@ public:
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
+  CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
+  bool OnChromeCommand(CefRefPtr<CefBrowser>, int command, cef_window_open_disposition_t) override;
+  // Page JavaScript gets its shortcuts first; suppress Chromium's fallback accelerators.
+  bool OnKeyEvent(CefRefPtr<CefBrowser>, const CefKeyEvent&, CefEventHandle) override { return true; }
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefProcessId, CefRefPtr<CefProcessMessage>) override;
   bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t prompt_id, const CefString& origin,
       uint32_t permissions, CefRefPtr<CefPermissionPromptCallback> callback) override;
@@ -75,6 +82,8 @@ public:
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override;
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* buffer, int width, int height) override;
   void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& info) override;
+  bool StartDragging(CefRefPtr<CefBrowser>, CefRefPtr<CefDragData>, DragOperationsMask, int, int) override;
+  void UpdateDragCursor(CefRefPtr<CefBrowser>, DragOperation) override;
   void OnPopupShow(CefRefPtr<CefBrowser>, bool show) override;
   void OnPopupSize(CefRefPtr<CefBrowser>, const CefRect& rect) override { popup_rect_ = rect; }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override;
@@ -112,6 +121,7 @@ public:
 private:
   ~Browser() override;
   CefRefPtr<CefBrowser> browser_;
+  CefRefPtr<Browser> creation_popup_;
   std::unique_ptr<Zane> zane_;
   GtkWidget* overlay_;
   GtkWidget* area_;
@@ -123,6 +133,7 @@ private:
   bool creating_ = false;
   int browser_id_ = 0;
   std::string pending_navigation_;
+  std::string redirect_url_;
   bool owns(CefRefPtr<CefBrowser> source) const;
   bool popup_visible_ = false;
   bool auth_has_document_ = false;
@@ -138,6 +149,14 @@ private:
   int account_width_ = 0, account_height_ = 0;
   double mouse_x_ = 0, mouse_y_ = 0;
   int drag_button_ = 0;
+  CefRefPtr<CefDragData> page_drag_;
+  DragOperationsMask page_drag_ops_ = DRAG_OPERATION_NONE;
+  DragOperation page_drag_operation_ = DRAG_OPERATION_NONE;
+  bool page_drag_inside_ = false;
+  void end_page_drag(bool drop);
+  guint paste_key_ = 0;
+  bool file_drag_hover_ = false, file_drag_entered_ = false;
+  GdkDragAction drag_files(const GValue* value, double x, double y);
   void setup_input();
   void changed();
   bool gl_ready();

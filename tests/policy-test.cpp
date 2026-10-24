@@ -25,6 +25,9 @@ int main(int argc, char** argv) {
   });
   g_test_add_func("/policy/authentication-return", +[] {
     g_assert_true(Policy::is_sign_in("https://www.figma.com/api/start_google_sso?redirect=/files"));
+    g_assert_true(Policy::is_sign_in("https://www.figma.com/start_google_sso"));
+    g_assert_true(Policy::is_sign_in("https://www.figma.com/finish_google_sso?code=fixture"));
+    g_assert_false(Policy::is_sign_in("https://www.figma.com/finish_google_sso_extra"));
     g_assert_false(Policy::is_sign_in("https://www.figma.com/design/auth/File"));
     g_assert_true(Policy::authentication_return("figma://app_auth/redeem?g_secret=test_token-123") == "https://www.figma.com/app_auth/redeem?g_secret=test_token-123");
     g_assert_true(Policy::authentication_return("figma://app_auth/redeem?g_secret=bad%26injected").empty());
@@ -32,9 +35,20 @@ int main(int argc, char** argv) {
   });
   g_test_add_func("/policy/new-file-tab", +[] {
     g_assert_true(Policy::is_new_tab(Policy::new_tab_url));
+    for (const auto* type : {"design", "board", "file", "slides", "make"}) {
+      const auto url = std::string("https://www.figma.com/") + type + "/new?team_id=123";
+      g_assert_true(Policy::is_new_tab(url));
+      g_assert_false(Policy::is_file(url));
+    }
+    g_assert_true(Policy::is_file("https://www.figma.com/design/newFile/Actual-file"));
     g_assert_true(Policy::title(Policy::new_tab_url) == "New File");
     g_assert_false(Policy::is_new_tab("https://www.figma.com/desktop_new_tab/other"));
     g_assert_false(Policy::is_new_tab("https://figma.com.attacker.example/desktop_new_tab"));
+  });
+  g_test_add_func("/policy/previews", +[] {
+    g_assert_true(Policy::is_preview("https://www.figma.com/proto/abc/Test?node-id=1-2"));
+    for (const auto* url : {"https://www.figma.com/design/abc/Test", "https://www.figma.com/proto/new", "https://figma.com.attacker.example/proto/abc/Test"})
+      g_assert_false(Policy::is_preview(url));
   });
   g_test_add_func("/policy/font-loopback", +[] {
     const char* page = "https://www.figma.com/design/abc/Test";

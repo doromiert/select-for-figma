@@ -37,6 +37,9 @@ rx, ry, child = c.c_int(), c.c_int(), c.c_ulong()
 assert x11.XTranslateCoordinates(display, data["window"], root, 0, 0, c.byref(rx), c.byref(ry), c.byref(child))
 start = (rx.value + data["start"][0], ry.value + data["start"][1])
 end = (rx.value + data["end"][0], ry.value + data["end"][1])
+if "end_window" in data:
+    assert x11.XTranslateCoordinates(display, data["end_window"], root, 0, 0, c.byref(rx), c.byref(ry), c.byref(child))
+    end = (rx.value + data["end"][0], ry.value + data["end"][1])
 if "end_root" in data:
     end = tuple(data["end_root"])
 xt.XTestFakeMotionEvent(display, -1, *start, 0)

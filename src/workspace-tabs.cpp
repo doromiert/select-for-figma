@@ -154,7 +154,7 @@ void strip_allocate(GtkWidget* widget, int width, int height, int baseline) {
     // widgets at each width, so text stays sharp and does not stretch.
     layout.from = layout.current; layout.to = target;
     for (const auto& [key, rect] : target) if (!layout.from.contains(key)) {
-      auto start = rect; start.origin.x += start.size.width/2; start.size.width = 0; layout.from[key] = start;
+      auto start = rect; start.origin.x += start.size.width; start.size.width = 0; layout.from[key] = start;
     }
     layout.progress = 0; adw_animation_play(layout.animation);
   } else if (adw_animation_get_state(layout.animation) == ADW_ANIMATION_PLAYING) {
@@ -447,18 +447,18 @@ void select_overview_host_init(SelectOverviewHost* host) {
     g_signal_emit_by_name(host, "drop-done"); gtk_widget_queue_draw(GTK_WIDGET(host));
   }), host);
 }
-struct Target { WorkspaceTabs* ui; CefRefPtr<Browser> browser; std::string id; };
+struct Target { WorkspaceTabs* ui; TabRef browser; std::string id; };
 struct GroupDragPayload { WorkspaceTabs* origin; std::string id; };
 GroupDragPayload* group_drag_copy(const GroupDragPayload* value) { return new GroupDragPayload(*value); }
 void group_drag_free(GroupDragPayload* value) { delete value; }
 G_DEFINE_BOXED_TYPE(GroupDragPayload,select_group_drag,group_drag_copy,group_drag_free)
 struct DragContext {
-  WorkspaceTabs* ui; CefRefPtr<Browser> browser;
+  WorkspaceTabs* ui; TabRef browser;
   GtkWidget* tile; std::string id; int x = 0, y = 0;
-  DragContext(WorkspaceTabs* ui, CefRefPtr<Browser> browser, GtkWidget* tile, const std::string& id) : ui(ui), browser(browser), tile(tile), id(id) { g_object_add_weak_pointer(G_OBJECT(tile), reinterpret_cast<gpointer*>(&this->tile)); }
+  DragContext(WorkspaceTabs* ui, TabRef browser, GtkWidget* tile, const std::string& id) : ui(ui), browser(browser), tile(tile), id(id) { g_object_add_weak_pointer(G_OBJECT(tile), reinterpret_cast<gpointer*>(&this->tile)); }
   ~DragContext() { if (tile) g_object_remove_weak_pointer(G_OBJECT(tile), reinterpret_cast<gpointer*>(&tile)); }
 };
-Target* target(GtkWidget* widget, WorkspaceTabs* ui, CefRefPtr<Browser> browser = nullptr, const std::string& id = "") {
+Target* target(GtkWidget* widget, WorkspaceTabs* ui, TabRef browser = nullptr, const std::string& id = "") {
   if (auto* existing = static_cast<Target*>(g_object_get_data(G_OBJECT(widget), "target"))) return existing;
   auto* data = new Target{ui, browser, id};
   g_object_set_data_full(G_OBJECT(widget), "target", data, +[](gpointer p) { delete static_cast<Target*>(p); }); return data;
@@ -480,7 +480,7 @@ GtkWidget* button(const char* icon, const char* tooltip) {
   gtk_widget_set_tooltip_text(widget, tooltip);
   gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, tooltip, -1); return widget;
 }
-GtkWidget* group_preview(CefRefPtr<Browser> browser, int width, int height) {
+GtkWidget* group_preview(TabRef browser, int width, int height) {
   GtkWidget* preview;
   auto* image = browser ? browser->thumbnail() : nullptr;
   if (image) {
@@ -749,11 +749,11 @@ void WorkspaceTabs::color_dialog(const std::string& id) {
     g_clear_error(&error);
   },choice); g_object_unref(dialog);
 }
-std::vector<CefRefPtr<Browser>> WorkspaceTabs::pages() const {
-  std::vector<CefRefPtr<Browser>> result;
+std::vector<TabRef> WorkspaceTabs::pages() const {
+  std::vector<TabRef> result;
   for (int i = 0; i < adw_tab_view_get_n_pages(win_.tabs); ++i) {
     auto* page = adw_tab_view_get_nth_page(win_.tabs, i);
-    if (auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"))) result.push_back(browser);
+    if (auto* browser = workspace_tab(page)) result.push_back(browser);
   }
   return result;
 }
@@ -766,7 +766,7 @@ void WorkspaceTabs::update() {
     const bool valid = std::any_of(all.begin(), all.end(), [&](const auto& b) { return b.get() == it->second && !b->closing && b->group_id == it->first; });
     if (!valid) it = last_group_tabs_.erase(it); else ++it;
   }
-  auto current = win_.current();
+  auto current = win_.current_tab();
   const std::string current_group = current && !current->is_home ? current->group_id : "";
   if (current && !current->closing && !current->is_home && group(current_group)) last_group_tabs_[current_group] = current.get();
   // A manual collapse remains collapsed until the selected tab changes.
@@ -775,8 +775,8 @@ void WorkspaceTabs::update() {
       const auto old_tab = std::find_if(all.begin(), all.end(), [&](const auto& b) { return b.get() == last_current_; });
       const auto new_tab = std::find(all.begin(), all.end(), current);
       const bool zooming = overview_open_ || pending_activation_ || (root_ && reinterpret_cast<SelectOverviewHost*>(root_)->animating);
-      const bool old_valid = last_current_ && (old_tab != all.end() || last_current_ == win_.home_browser_.get());
-      const bool new_valid = current && (new_tab != all.end() || current == win_.home_browser_);
+      const bool old_valid = last_current_ && (old_tab != all.end() || last_current_ == win_.tab_for(win_.home_browser_).get());
+      const bool new_valid = current && (new_tab != all.end() || current == win_.tab_for(win_.home_browser_));
       // Home occupies the position immediately before the document tabs.
       const int old_position = old_tab == all.end() ? -1 : old_tab-all.begin();
       const int new_position = new_tab == all.end() ? -1 : new_tab-all.begin();
@@ -786,7 +786,7 @@ void WorkspaceTabs::update() {
     if (current && !current->is_home) expand_header(current_group);
     last_current_ = current.get(); last_current_group_ = current_group;
   }
-  std::ostringstream value; value << win_.current().get();
+  std::ostringstream value; value << win_.current_tab().get();
   for (auto& b : pages()) value << b.get() << b->name << b->loading << b->group_id;
   for (const auto& g : win_.app.state.groups) value << g.id << g.title << g.collapsed << g.color;
   if (value.str() == signature_) return;
@@ -796,7 +796,7 @@ void WorkspaceTabs::update() {
 void WorkspaceTabs::normalize_order() {
   // The visual group order and keyboard tab order use the same model. Moving
   // a distant tab into a group makes its members contiguous in AdwTabView.
-  const auto all = pages(); std::vector<CefRefPtr<Browser>> ordered; std::set<std::string> seen;
+  const auto all = pages(); std::vector<TabRef> ordered; std::set<std::string> seen;
   for (const auto& browser : all) {
     if (!group(browser->group_id)) ordered.push_back(browser);
     else if (seen.insert(browser->group_id).second)
@@ -816,7 +816,7 @@ void WorkspaceTabs::changed() {
   // A new Window can receive page-attached before it is in Application::windows.
   update(); win_.app.persist(); win_.app.queue_save();
 }
-void WorkspaceTabs::activate(CefRefPtr<Browser> browser) {
+void WorkspaceTabs::activate(TabRef browser) {
   if (!browser || browser->closing || browser->owner() != &win_) return;
   if (overview_open_) {
     pending_activation_ = browser;
@@ -824,18 +824,19 @@ void WorkspaceTabs::activate(CefRefPtr<Browser> browser) {
     auto* image = browser->thumbnail(); g_set_object(&host->activation_image, image); if (image) g_object_unref(image);
     show_overview(false); return;
   }
-  if (browser->is_home) { win_.native_home(); if (auto current = win_.current()) gtk_widget_grab_focus(current->surface()); return; }
+  if (browser->is_home) { win_.native_home(); if (auto current = win_.current_tab()) gtk_widget_grab_focus(current->surface()); return; }
   expand_header(browser->group_id);
+  browser->mount();
   auto* page = adw_tab_view_get_page(win_.tabs, browser->widget());
   selecting_ = true; adw_tab_view_set_selected_page(win_.tabs, page); selecting_ = false;
   gtk_stack_set_visible_child_name(GTK_STACK(win_.content_), "documents");
   show_overview(false); win_.update(); gtk_widget_grab_focus(browser->surface());
 }
 void WorkspaceTabs::new_tab() {
-  const auto current = win_.current();
+  const auto current = win_.current_tab();
   const auto group_id = current && !current->is_home ? current->group_id : std::string();
   if (!overview_open_) {
-    auto browser = win_.open(Policy::new_tab_url);
+    auto browser = win_.tab_for(win_.open(Policy::new_tab_url));
     if (!group_id.empty()) assign(browser, group_id);
     activate(browser); return;
   }
@@ -843,7 +844,7 @@ void WorkspaceTabs::new_tab() {
   // Selecting the new browser earlier chooses the previous card as the zoom
   // origin and maps Chromium while the animation is starting.
   selecting_ = true;
-  auto browser = win_.open(Policy::new_tab_url, false, true);
+  auto browser = win_.tab_for(win_.open(Policy::new_tab_url, false, true));
   if (!group_id.empty()) assign(browser, group_id);
   selecting_ = false; pending_activation_ = browser; zoom_from_new_tab_ = true;
   auto* host = reinterpret_cast<SelectOverviewHost*>(root_);
@@ -856,7 +857,7 @@ void WorkspaceTabs::new_tab() {
   auto* image = gtk_snapshot_free_to_paintable(snapshot, &bounds.size); g_set_object(&host->activation_image, image); g_object_unref(image);
   show_overview(false);
 }
-std::string WorkspaceTabs::create_group(const std::string& title, CefRefPtr<Browser> browser, const std::string& color) {
+std::string WorkspaceTabs::create_group(const std::string& title, TabRef browser, const std::string& color) {
   if (!browser || browser->is_home || browser->closing || browser->owner() != &win_ || title.empty()) return {};
   char* uuid = g_uuid_string_random(); std::string id(uuid); g_free(uuid);
   win_.app.state.groups.push_back({id, title, overview_open_,color}); browser->group_id = id;
@@ -864,7 +865,7 @@ std::string WorkspaceTabs::create_group(const std::string& title, CefRefPtr<Brow
   if (!overview_open_) activate(browser);
   changed(); return id;
 }
-void WorkspaceTabs::assign(CefRefPtr<Browser> browser, const std::string& id) {
+void WorkspaceTabs::assign(TabRef browser, const std::string& id) {
   if (!browser || browser->is_home || browser->closing || browser->owner() != &win_ || (!id.empty() && !group(id))) return;
   browser->group_id = id; changed();
 }
@@ -883,7 +884,7 @@ void WorkspaceTabs::expand_header(const std::string& id) {
 void WorkspaceTabs::select_group(const std::string& id) {
   const auto all = pages();
   const auto remembered = last_group_tabs_.find(id);
-  CefRefPtr<Browser> selected;
+  TabRef selected;
   for (const auto& b : all) if (b->group_id == id && !b->closing) {
     selected = b;
     if (remembered != last_group_tabs_.end() && remembered->second == b.get()) break;
@@ -892,11 +893,11 @@ void WorkspaceTabs::select_group(const std::string& id) {
   activate(selected); changed();
 }
 void WorkspaceTabs::ungroup(const std::string& id) {
-  for (auto& window : win_.app.windows) for (auto& b : window->browsers_) if (b->group_id == id) b->group_id.clear();
+  for (auto& window : win_.app.windows) for (auto& b : window->placements_) if (b->group_id == id) b->group_id.clear();
   auto& groups = win_.app.state.groups;
   groups.erase(std::remove_if(groups.begin(), groups.end(), [&](const auto& g) { return g.id == id; }), groups.end()); changed();
 }
-void WorkspaceTabs::name_dialog(CefRefPtr<Browser> browser, const std::string& id) {
+void WorkspaceTabs::name_dialog(TabRef browser, const std::string& id) {
   auto* g = group(id);
   if (browser && browser->is_home) browser = nullptr;
   if (!id.empty() && !g) return;
@@ -928,7 +929,7 @@ void WorkspaceTabs::name_dialog(CefRefPtr<Browser> browser, const std::string& i
       if (data->id.empty()) {
         auto* ui = data->ui; auto browser = data->browser;
         if (!browser) {
-          ui->selecting_ = true; browser = ui->win_.open(Policy::new_tab_url, !ui->overview_open_, ui->overview_open_); ui->selecting_ = false;
+          ui->selecting_ = true; browser = ui->win_.tab_for(ui->win_.open(Policy::new_tab_url, !ui->overview_open_, ui->overview_open_)); ui->selecting_ = false;
         }
         const auto id = ui->create_group(text,browser,color_hex(*gtk_color_dialog_button_get_rgba(GTK_COLOR_DIALOG_BUTTON(g_object_get_data(G_OBJECT(dialog),"group-color")))));
         if (ui->overview_open_ && !id.empty()) ui->expand_overview(id);
@@ -964,12 +965,12 @@ GtkWidget* WorkspaceTabs::thumbnail(CefRefPtr<Browser> browser, int width, int h
   gtk_widget_set_size_request(picture, width, height); return picture;
 }
 
-GtkWidget* WorkspaceTabs::tab(CefRefPtr<Browser> browser, bool preview) {
+GtkWidget* WorkspaceTabs::tab(TabRef browser, bool preview) {
   GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class(box, preview ? "overview-tab" : "document-tab");
   if (!preview) strip_tabs_[browser.get()] = box;
   if (dropping_group_.empty() && dropping_browser_.get() == browser.get() && preview == dropping_in_overview_) gtk_widget_add_css_class(box, "drag-placeholder");
-  const bool selected = win_.current().get() == browser.get();
+  const bool selected = win_.current_tab().get() == browser.get();
   if (selected) gtk_widget_add_css_class(box, "selected");
   GtkWidget* main = GTK_WIDGET(g_object_new(select_tab_button_get_type(), nullptr));
   gtk_widget_add_css_class(main, "flat"); gtk_widget_add_css_class(main, "tab-label"); gtk_widget_set_hexpand(main, true);
@@ -1041,7 +1042,7 @@ GtkWidget* WorkspaceTabs::tab(CefRefPtr<Browser> browser, bool preview) {
   if (preview) { gtk_widget_set_size_request(box, tile_width_, -1); gtk_widget_set_halign(box, GTK_ALIGN_CENTER); }
   gtk_widget_set_hexpand(box, !preview); gtk_widget_set_valign(box, GTK_ALIGN_CENTER); return box;
 }
-void WorkspaceTabs::attach_drag(GtkWidget* source, GtkWidget* tile, CefRefPtr<Browser> browser, const std::string& id) {
+void WorkspaceTabs::attach_drag(GtkWidget* source, GtkWidget* tile, TabRef browser, const std::string& id) {
   GtkDragSource* drag = gtk_drag_source_new(); gtk_drag_source_set_actions(drag, GDK_ACTION_MOVE);
   // The window handle must not move the window while the tab's drag source
   // waits for GTK's DND threshold. Motion bubbles through the tab first.
@@ -1105,7 +1106,7 @@ void WorkspaceTabs::attach_drag(GtkWidget* source, GtkWidget* tile, CefRefPtr<Br
     if (reason != GDK_DRAG_CANCEL_NO_TARGET || data->ui->win_.closing || data->ui->win_.destroyed) return false;
     auto* device = gdk_drag_get_device(drag);
     if (device && gdk_device_get_surface_at_position(device,nullptr,nullptr) == gtk_native_get_surface(GTK_NATIVE(data->ui->win_.window))) return false;
-    struct DetachRequest { WorkspaceTabs* ui; CefRefPtr<Browser> browser; std::string id; };
+    struct DetachRequest { WorkspaceTabs* ui; TabRef browser; std::string id; };
     auto* request = new DetachRequest{data->ui,data->browser,data->id};
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,+[](gpointer p) -> gboolean {
       auto* request = static_cast<DetachRequest*>(p); if (!request->ui->win_.closing && !request->ui->win_.destroyed) request->ui->detach(request->browser,request->id); return G_SOURCE_REMOVE;
@@ -1131,20 +1132,20 @@ void WorkspaceTabs::group_drop(GtkWidget* widget, const std::string& id) {
     return data->ui->drop_on(value, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller)), x, y, nullptr, data->id);
   }), target(widget, this, nullptr, id)); gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(drop));
 }
-bool WorkspaceTabs::drop_on(const GValue* value, GtkWidget* widget, double x, double y, CefRefPtr<Browser> destination, const std::string& target_id) {
+bool WorkspaceTabs::drop_on(const GValue* value, GtkWidget* widget, double x, double y, TabRef destination, const std::string& target_id) {
   const auto all = pages();
   if (G_VALUE_HOLDS(value,select_group_drag_get_type())) {
     auto* payload = static_cast<GroupDragPayload*>(g_value_get_boxed(value)); if (!payload || !payload->origin) return false;
     auto* origin = payload->origin; const auto id = payload->id;
     if (id.empty() || id != origin->drag_group_ || !group(id) || &origin->win_.app != &win_.app || origin->win_.closing) return false;
     if (origin != this) {
-      CefRefPtr<Browser> member; for (const auto& b : origin->pages()) if (b->group_id == id && !b->closing) { member = b; break; }
+      TabRef member; for (const auto& b : origin->pages()) if (b->group_id == id && !b->closing) { member = b; break; }
       if (!member) return false;
       int position = destination ? adw_tab_view_get_page_position(win_.tabs,adw_tab_view_get_page(win_.tabs,destination->widget())) : adw_tab_view_get_n_pages(win_.tabs);
       if (!destination && !target_id.empty()) for (const auto& b : all) if (b->group_id == target_id) position = adw_tab_view_get_page_position(win_.tabs,adw_tab_view_get_page(win_.tabs,b->widget()))+1;
       prepare_drop(member,widget,x,y,id); origin->end_drag(); receive(member,id,origin->win_,position); return true;
     }
-    std::vector<CefRefPtr<Browser>> members, ordered;
+    std::vector<TabRef> members, ordered;
     for (const auto& b : all) (b->group_id == id ? members : ordered).push_back(b);
     if (members.empty()) return false;
     const std::string destination_group = destination ? destination->group_id : target_id;
@@ -1166,7 +1167,7 @@ bool WorkspaceTabs::drop_on(const GValue* value, GtkWidget* widget, double x, do
   }
   if (!G_VALUE_HOLDS(value, ADW_TYPE_TAB_PAGE)) return false;
   auto* page = ADW_TAB_PAGE(g_value_get_object(value));
-  CefRefPtr<Browser> source = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)), "browser"));
+  TabRef source = workspace_tab(page);
   if (!source || source->closing || !source->owner()) return false;
   if (destination && destination->owner() != &win_) return false;
   if (!destination && !target_id.empty() && !group(target_id)) return false;
@@ -1180,7 +1181,7 @@ bool WorkspaceTabs::drop_on(const GValue* value, GtkWidget* widget, double x, do
   int position = destination ? adw_tab_view_get_page_position(win_.tabs, adw_tab_view_get_page(win_.tabs, destination->widget())) : adw_tab_view_get_n_pages(win_.tabs);
   if (!destination && !id.empty()) {
     // A tab dropped onto a group joins it at the end, without scattering its members.
-    std::vector<CefRefPtr<Browser>> remaining;
+    std::vector<TabRef> remaining;
     for (const auto& b : all) if (b != source) remaining.push_back(b);
     for (size_t i = 0; i < remaining.size(); ++i) if (remaining[i]->group_id == id) position = i+1;
   }
@@ -1198,7 +1199,7 @@ void WorkspaceTabs::rebuild_strip() {
   for (const auto& browser : all) if (auto* g = group(browser->group_id); g && !g->collapsed) { expanded_header = g->id; break; }
   update_colors(expanded_header);
   g_object_set_data(G_OBJECT(strip_contents_), "tab-count", GINT_TO_POINTER(all.size()));
-  auto shape_pages = all; std::sort(shape_pages.begin(), shape_pages.end(), [](const auto& a, const auto& b) { return std::less<Browser*>{}(a.get(), b.get()); });
+  auto shape_pages = all; std::sort(shape_pages.begin(), shape_pages.end(), [](const auto& a, const auto& b) { return std::less<WorkspaceTab*>{}(a.get(), b.get()); });
   std::ostringstream shape;
   for (const auto& browser : shape_pages) {
     shape << browser.get() << browser->group_id;
@@ -1247,7 +1248,7 @@ void WorkspaceTabs::rebuild_strip() {
     gtk_widget_add_css_class(container,group_class(id).c_str());
     gtk_widget_add_css_class(container, "tab-group"); gtk_widget_set_valign(container, GTK_ALIGN_CENTER); gtk_widget_set_hexpand(container, true);
     gtk_widget_set_tooltip_text(container, g->title.c_str());
-    if (auto current = win_.current(); current && !current->is_home && current->group_id == id) {
+    if (auto current = win_.current_tab(); current && !current->is_home && current->group_id == id) {
       gtk_widget_add_css_class(container, "active-group"); selected = g->collapsed ? container : strip_tab(current.get());
     }
     strip_groups_[id] = container;
@@ -1304,7 +1305,7 @@ GtkWidget* WorkspaceTabs::create_root(GtkWidget* workspace) {
   g_signal_connect(root_, "transition-done", G_CALLBACK(+[](GtkWidget*, WorkspaceTabs* self) {
     if (self->pending_activation_ && !self->win_.destroyed && !self->win_.closing) {
       auto browser = self->pending_activation_;
-      if (browser->is_home) { self->win_.native_home(); if (auto current = self->win_.current()) gtk_widget_grab_focus(current->surface()); }
+      if (browser->is_home) { self->win_.native_home(); if (auto current = self->win_.current_tab()) gtk_widget_grab_focus(current->surface()); }
       else self->activate(browser);
       self->pending_activation_ = nullptr;
     }
@@ -1322,7 +1323,7 @@ void WorkspaceTabs::show_overview(bool visible) {
   gtk_widget_set_child_visible(overview_, true); gtk_widget_set_can_target(overview_, visible); gtk_widget_set_can_focus(overview_, visible);
   gtk_widget_set_can_target(host->workspace, false); gtk_widget_set_can_focus(host->workspace, !visible);
   if (visible) { pending_activation_ = nullptr; g_clear_object(&host->activation_image); layout_width_ = gtk_widget_get_width(root_); rebuild_overview(); }
-  auto browser = pending_activation_ ? pending_activation_ : win_.current(); GtkWidget* thumbnail = nullptr;
+  auto browser = pending_activation_ ? pending_activation_ : win_.current_tab(); GtkWidget* thumbnail = nullptr;
   if (zoom_from_new_tab_ && !visible) thumbnail = new_tab_button_;
   else if (browser && browser->is_home) thumbnail = home_card_;
   else if (browser) {
@@ -1338,12 +1339,12 @@ void WorkspaceTabs::show_overview(bool visible) {
   if (visible) gtk_widget_child_focus(overview_contents_, GTK_DIR_TAB_FORWARD);
   else { gtk_search_bar_set_search_mode(GTK_SEARCH_BAR(search_bar_), false); if (browser && !pending_activation_) gtk_widget_grab_focus(browser->surface()); }
 }
-GtkWidget* WorkspaceTabs::strip_tab(Browser* browser) const {
+GtkWidget* WorkspaceTabs::strip_tab(WorkspaceTab* browser) const {
   auto found = strip_tabs_.find(browser); return found == strip_tabs_.end() ? nullptr : found->second;
 }
 double WorkspaceTabs::drop_progress() const { return reinterpret_cast<SelectOverviewHost*>(root_)->drop_progress; }
 GtkWidget* WorkspaceTabs::transition_origin() const { return reinterpret_cast<SelectOverviewHost*>(root_)->thumbnail; }
-void WorkspaceTabs::prepare_drop(CefRefPtr<Browser> browser, GtkWidget* widget, double x, double y, const std::string& id) {
+void WorkspaceTabs::prepare_drop(TabRef browser, GtkWidget* widget, double x, double y, const std::string& id) {
   if (!browser || !browser->owner() || !root_) return;
   auto* origin = browser->owner()->workspace.get(); if (!origin->drag_image_) return;
   auto* host = reinterpret_cast<SelectOverviewHost*>(root_);
@@ -1436,9 +1437,9 @@ void WorkspaceTabs::attach_reorder_drop(GtkWidget* widget) {
     return self->drop_on(value, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller)), x, y, destination->browser, destination->id);
   }), this); gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(reorder));
 }
-void WorkspaceTabs::receive(CefRefPtr<Browser> browser, const std::string& id, Window& origin, int position) {
+void WorkspaceTabs::receive(TabRef browser, const std::string& id, Window& origin, int position) {
   if (!browser || browser->closing || &origin == &win_) return;
-  auto* source = origin.workspace.get(); std::vector<CefRefPtr<Browser>> members;
+  auto* source = origin.workspace.get(); std::vector<TabRef> members;
   if (id.empty()) { browser->group_id.clear(); members.push_back(browser); }
   else for (const auto& member : source->pages()) if (member->group_id == id && !member->closing) members.push_back(member);
   if (members.empty()) return;
@@ -1453,7 +1454,7 @@ void WorkspaceTabs::receive(CefRefPtr<Browser> browser, const std::string& id, W
   source->normalizing_ = normalizing_ = false; source->end_drag();
   changed(); activate(preferred); gtk_window_present(win_.window);
 }
-void WorkspaceTabs::detach(CefRefPtr<Browser> browser, const std::string& id) {
+void WorkspaceTabs::detach(TabRef browser, const std::string& id) {
   if (!browser || browser->closing || browser->owner() != &win_) return;
   end_drag(); auto* other = win_.app.new_window(false); other->workspace->receive(browser,id,win_,0);
 }
@@ -1463,14 +1464,14 @@ void WorkspaceTabs::attach_window_drop(GtkWidget* widget) {
   g_signal_connect(drop,"motion",G_CALLBACK(+[](GtkDropTarget* drop,double,double,WorkspaceTabs* self) -> GdkDragAction {
     const auto* value = gtk_drop_target_get_value(drop); if (!value) return GDK_ACTION_MOVE;
     if (G_VALUE_HOLDS(value,ADW_TYPE_TAB_PAGE)) {
-      auto* page = ADW_TAB_PAGE(g_value_get_object(value)); auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)),"browser"));
+      auto* page = ADW_TAB_PAGE(g_value_get_object(value)); auto* browser = workspace_tab(page);
       return browser && browser->owner() != &self->win_ ? GDK_ACTION_MOVE : static_cast<GdkDragAction>(0);
     }
     auto* payload = static_cast<GroupDragPayload*>(g_value_get_boxed(value)); return payload && payload->origin != self ? GDK_ACTION_MOVE : static_cast<GdkDragAction>(0);
   }),this);
   g_signal_connect(drop,"drop",G_CALLBACK(+[](GtkDropTarget* drop,const GValue* value,double x,double y,WorkspaceTabs* self) -> gboolean {
     if (G_VALUE_HOLDS(value,ADW_TYPE_TAB_PAGE)) {
-      auto* page = ADW_TAB_PAGE(g_value_get_object(value)); auto* browser = static_cast<Browser*>(g_object_get_data(G_OBJECT(adw_tab_page_get_child(page)),"browser"));
+      auto* page = ADW_TAB_PAGE(g_value_get_object(value)); auto* browser = workspace_tab(page);
       if (!browser || browser->owner() == &self->win_) return false;
     } else {
       auto* payload = static_cast<GroupDragPayload*>(g_value_get_boxed(value)); if (!payload || payload->origin == self) return false;
@@ -1481,7 +1482,7 @@ void WorkspaceTabs::attach_window_drop(GtkWidget* widget) {
     return self->drop_on(value,widget,x,y,destination ? destination->browser : nullptr,destination ? destination->id : "");
   }),this); gtk_widget_add_controller(widget,GTK_EVENT_CONTROLLER(drop));
 }
-GtkWidget* WorkspaceTabs::preview_button(Browser* browser) const {
+GtkWidget* WorkspaceTabs::preview_button(WorkspaceTab* browser) const {
   auto found = preview_buttons_.find(browser); return found == preview_buttons_.end() ? nullptr : found->second;
 }
 double WorkspaceTabs::transition_progress() const { return reinterpret_cast<SelectOverviewHost*>(root_)->progress; }
@@ -1513,7 +1514,7 @@ void WorkspaceTabs::rebuild_overview() {
   const std::string visible_drawer = expanded_.empty() && previous_progress > 0 ? previous_id : expanded_;
   end_drag(); clear(overview_contents_); home_card_ = nullptr; drawer_ = nullptr; drawer_id_.clear(); overview_tiles_.clear(); previews_.clear(); preview_buttons_.clear(); overview_groups_.clear();
   adw_window_title_set_title(overview_title_, (std::to_string(adw_tab_view_get_n_pages(win_.tabs)) + (adw_tab_view_get_n_pages(win_.tabs) == 1 ? " Tab" : " Tabs")).c_str());
-  struct Node { std::string id; CefRefPtr<Browser> browser; };
+  struct Node { std::string id; TabRef browser; };
   std::vector<Node> nodes; auto all = pages(); std::set<std::string> seen;
   for (auto& browser : all) {
     auto* g = group(browser->group_id);
@@ -1538,9 +1539,9 @@ void WorkspaceTabs::rebuild_overview() {
   gtk_widget_set_size_request(home_card_, tile_width_*columns+5*(columns-1)-12, 48); gtk_widget_set_halign(home_card_, GTK_ALIGN_CENTER);
   gtk_widget_set_margin_top(home_card_, 6); gtk_widget_set_margin_bottom(home_card_, 12);
   gtk_accessible_update_property(GTK_ACCESSIBLE(home_card_), GTK_ACCESSIBLE_PROPERTY_LABEL, "Home", GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Open Home", -1);
-  if (auto browser = win_.current(); browser && browser->is_home) gtk_widget_add_css_class(home_card_, "active-home");
+  if (auto browser = win_.current_tab(); browser && browser->is_home) gtk_widget_add_css_class(home_card_, "active-home");
   g_signal_connect(home_card_, "clicked", G_CALLBACK(+[](GtkButton*, WorkspaceTabs* self) {
-    self->activate(self->win_.auth_browser_ ? self->win_.auth_browser_ : self->win_.home_browser_);
+    self->activate(self->win_.tab_for(self->win_.auth_browser_ ? self->win_.auth_browser_ : self->win_.home_browser_));
   }), this); gtk_box_append(GTK_BOX(overview_contents_), home_card_);
   if (nodes.empty()) {
     GtkWidget* status = adw_status_page_new(); adw_status_page_set_title(ADW_STATUS_PAGE(status), all.empty() ? "No Open Tabs" : "No Matching Tabs");
@@ -1558,7 +1559,7 @@ void WorkspaceTabs::rebuild_overview() {
       else {
         auto* g = group(node.id); tile = gtk_button_new(); gtk_widget_add_css_class(tile, "flat"); gtk_widget_add_css_class(tile, "group-card"); gtk_widget_add_css_class(tile,group_class(node.id).c_str());
         GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-        std::vector<CefRefPtr<Browser>> members; for (const auto& browser : all) if (browser->group_id == node.id) members.push_back(browser);
+        std::vector<TabRef> members; for (const auto& browser : all) if (browser->group_id == node.id) members.push_back(browser);
         const auto count = members.size();
         gtk_widget_set_tooltip_text(tile, (g->title+" · "+std::to_string(count)+(count == 1 ? " tab" : " tabs")).c_str());
         GtkWidget* previews = gtk_grid_new(); gtk_grid_set_column_homogeneous(GTK_GRID(previews), true); gtk_grid_set_row_homogeneous(GTK_GRID(previews), true);
@@ -1647,14 +1648,20 @@ void WorkspaceTabs::popup(GtkWidget* parent, GMenu* menu, double x, double y) {
   }), nullptr);
   gtk_popover_popup(GTK_POPOVER(popover)); g_object_unref(menu);
 }
-void WorkspaceTabs::tab_menu(GtkWidget* parent, CefRefPtr<Browser> browser, double x, double y) {
+void WorkspaceTabs::tab_menu(GtkWidget* parent, TabRef browser, double x, double y) {
   if (browser->owner() != &win_ || browser->closing) return;
   auto* page = adw_tab_view_get_page(win_.tabs, browser->widget());
   g_signal_emit_by_name(win_.tabs, "setup-menu", page);
   GMenu* menu = g_menu_new(); g_menu_append_section(menu, nullptr, adw_tab_view_get_menu_model(win_.tabs));
   GMenu* grouping = g_menu_new(); g_menu_append(grouping, "New Group…", "win.tab-group-new");
   GMenu* move = g_menu_new();
-  for (const auto& g : win_.app.state.groups) if (win_.app.group_in_use(g.id)) item(move, g.title.c_str(), "win.tab-group-move", g.id);
+  GMenu* copies = g_menu_new();
+  item(copies, "Outside Groups", "win.tab-group-copy", "");
+  for (const auto& g : win_.app.state.groups) if (win_.app.group_in_use(g.id)) {
+    item(move, g.title.c_str(), "win.tab-group-move", g.id);
+    item(copies, g.title.c_str(), "win.tab-group-copy", g.id);
+  }
+  g_menu_append_submenu(grouping, "Add Copy to", G_MENU_MODEL(copies)); g_object_unref(copies);
   if (!browser->group_id.empty()) item(move, "Remove from Group", "win.tab-group-move", "");
   if (g_menu_model_get_n_items(G_MENU_MODEL(move))) g_menu_append_submenu(grouping, "Move to Group", G_MENU_MODEL(move));
   g_object_unref(move); g_menu_append_section(menu, nullptr, G_MENU_MODEL(grouping)); g_object_unref(grouping); popup(parent, menu, x, y);
@@ -1666,3 +1673,10 @@ void WorkspaceTabs::group_menu(GtkWidget* parent, const std::string& id, double 
   item(menu, g->collapsed ? "Expand Group" : "Collapse Group", "win.group-toggle", id);
   item(menu, "Ungroup Tabs", "win.group-ungroup", id); popup(parent, menu, x, y);
 }
+
+void WorkspaceTabs::activate(CefRefPtr<Browser> browser) { activate(win_.tab_for(browser)); }
+std::string WorkspaceTabs::create_group(const std::string& title, CefRefPtr<Browser> browser, const std::string& color) { return create_group(title, win_.tab_for(browser), color); }
+void WorkspaceTabs::assign(CefRefPtr<Browser> browser, const std::string& id) { assign(win_.tab_for(browser), id); }
+void WorkspaceTabs::name_dialog(CefRefPtr<Browser> browser, const std::string& id) { name_dialog(win_.tab_for(browser), id); }
+GtkWidget* WorkspaceTabs::preview_button(Browser* browser) const { return preview_button(win_.tab_for(browser).get()); }
+GtkWidget* WorkspaceTabs::strip_tab(Browser* browser) const { return strip_tab(win_.tab_for(browser).get()); }

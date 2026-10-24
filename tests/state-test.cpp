@@ -70,5 +70,17 @@ int main(int argc, char** argv) {
     State malformed(directory); g_assert_cmpuint(malformed.groups.size(), ==, 1); g_assert_true(malformed.groups[0].color.empty()); g_assert_true(malformed.tabs[0].group_id.empty());
     std::filesystem::remove_all(directory); g_free(directory);
   });
+  g_test_add_func("/state/shared-tab-placements", +[] {
+    char* directory = g_dir_make_tmp("select-copies-state-XXXXXX", nullptr);
+    State state(directory); state.groups = {{"a", "A"}, {"b", "B"}};
+    const std::string url = "https://www.figma.com/design/shared/File";
+    state.tabs = {{url, "File", "a"}, {url, "File", "b"}, {url, "File"}, {url, "File"}};
+    state.save(); State loaded(directory);
+    g_assert_cmpuint(loaded.tabs.size(), ==, 4);
+    g_assert_cmpstr(loaded.tabs[0].group_id.c_str(), ==, "a");
+    g_assert_cmpstr(loaded.tabs[1].group_id.c_str(), ==, "b");
+    g_assert_true(loaded.tabs[2].group_id.empty()); g_assert_true(loaded.tabs[3].group_id.empty());
+    std::filesystem::remove_all(directory); g_free(directory);
+  });
   return g_test_run();
 }

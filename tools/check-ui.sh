@@ -46,7 +46,12 @@ run_check() {
   local name="$1"; shift
   if [[ -n "${SELECT_FOR_FIGMA_CHECKS:-}" && " $SELECT_FOR_FIGMA_CHECKS " != *" $name "* ]]; then return; fi
   local driver_pids=()
-  if [[ "$name" == zane-keyboard || "$name" == keyboard-input ]]; then python3 tools/drag-fixture.py "$check_dir/$name.png.drag.json" >"$check_dir/$name-driver.log" 2>&1 & driver_pids+=("$!"); fi
+  if [[ "$name" == auth-account-* ]]; then
+    for step in sign-in account; do
+      python3 tools/drag-fixture.py "$check_dir/$name.png.$step.drag.json" >"$check_dir/$name-$step-driver.log" 2>&1 & driver_pids+=("$!")
+    done
+  fi
+  if [[ "$name" == zane-keyboard || "$name" == editor-shortcuts || "$name" == editor-drag-* || "$name" == editor-input || "$name" == keyboard-input || "$name" == file-drop ]]; then python3 tools/drag-fixture.py "$check_dir/$name.png.drag.json" >"$check_dir/$name-driver.log" 2>&1 & driver_pids+=("$!"); fi
   if [[ "$name" == overflow-drag || "$name" == interaction-* || "$name" == drag || "$name" == header-drag || "$name" == middle-click || "$name" == group-create || "$name" == group-header-drag || "$name" == group-overview-drag || "$name" == group-member-drag || "$name" == group-drawer-drag || "$name" == group-tab-drag || "$name" == group-join-drag || "$name" == group-extract-drag || "$name" == group-transfer-drag ]]; then python3 tools/drag-fixture.py "$check_dir/$name.png.drag.json" >"$check_dir/$name-driver.log" 2>&1 & driver_pids+=("$!"); fi
   if [[ "$name" == middle-click ]]; then python3 tools/drag-fixture.py "$check_dir/$name.png.overview.drag.json" >"$check_dir/$name-overview-driver.log" 2>&1 & driver_pids+=("$!"); fi
   if [[ "$name" == group-create ]]; then python3 tools/drag-fixture.py "$check_dir/$name.png.menu.drag.json" >"$check_dir/$name-menu-driver.log" 2>&1 & driver_pids+=("$!"); fi
@@ -130,6 +135,10 @@ SELECT_FOR_FIGMA_TEST_GROUP_DRAG=1 SELECT_FOR_FIGMA_TEST_GROUP_DRAG_OVERVIEW=1 S
 SELECT_FOR_FIGMA_TEST_GROUP_DRAG=1 SELECT_FOR_FIGMA_TEST_GROUP_DRAG_OVERVIEW=1 SELECT_FOR_FIGMA_TEST_GROUP_DRAG_MEMBERS=1 SELECT_FOR_FIGMA_TEST_GROUP_DRAG_JOIN=1 run_check group-transfer-drag --self-test
 SELECT_FOR_FIGMA_TEST_TAB_CHROME=1 run_check tab-chrome --self-test
 SELECT_FOR_FIGMA_TEST_MIDDLE_CLICK=1 run_check middle-click --self-test
+SELECT_FOR_FIGMA_TEST_COPY_RESTORE=1 run_check tab-copy-restore --self-test
+SELECT_FOR_FIGMA_TEST_TAB_OPEN_CONTEXT=1 run_check tab-open-context --render-test
+SELECT_FOR_FIGMA_TEST_TAB_COPIES=1 run_check tab-copies --render-test
+SELECT_FOR_FIGMA_TEST_NEW_FILE_ROUTING=1 run_check new-file-routing --self-test
 SELECT_FOR_FIGMA_TEST_OVERVIEW_NEW_TAB=1 run_check overview-new-tab --self-test
 SELECT_FOR_FIGMA_TEST_DOWNLOADS=1 run_check downloads --self-test
 SELECT_FOR_FIGMA_TEST_HOME_CARD=1 run_check home --self-test
@@ -142,7 +151,16 @@ SELECT_FOR_FIGMA_TEST_RENDER_OVERVIEW=1 SELECT_FOR_FIGMA_TEST_RENDER_GROUPS=1 SE
 SELECT_FOR_FIGMA_TEST_RENDER_OVERVIEW=1 SELECT_FOR_FIGMA_TEST_DRAG=1 run_check drag --render-test
 SELECT_FOR_FIGMA_TEST_RENDER_OVERVIEW=1 SELECT_FOR_FIGMA_TEST_DRAG=1 SELECT_FOR_FIGMA_TEST_HEADER_DRAG=1 run_check header-drag --render-test
 SELECT_FOR_FIGMA_TEST_RENDER_STATE=1 run_check render-state --render-test
+SELECT_FOR_FIGMA_TEST_PAGE_ZOOM=1 run_check page-zoom --render-test
+SELECT_FOR_FIGMA_TEST_PREVIEW_WINDOWS=1 run_check preview-windows --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_SHORTCUTS=1 run_check editor-shortcuts --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_DRAG=1 SELECT_FOR_FIGMA_TEST_SIDEBAR_DRAG=1 run_check editor-drag-sidebar --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_DRAG=1 run_check editor-drag-pointer --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_DRAG=1 SELECT_FOR_FIGMA_TEST_EDITOR_DRAG_HTML5=1 run_check editor-drag-html5 --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_DRAG=1 SELECT_FOR_FIGMA_TEST_EDITOR_DRAG_CANCEL=1 run_check editor-drag-cancel --render-test
+SELECT_FOR_FIGMA_TEST_EDITOR_INPUT=1 run_check editor-input --render-test
 GTK_IM_MODULE=simple SELECT_FOR_FIGMA_TEST_KEYBOARD_INPUT=1 run_check keyboard-input --render-test
+SELECT_FOR_FIGMA_TEST_FILE_DROP=1 run_check file-drop --render-test
 SELECT_FOR_FIGMA_TEST_COPY=1 run_check copy --render-test
 SELECT_FOR_FIGMA_TEST_CLIPBOARD=1 SELECT_FOR_FIGMA_TEST_CURSOR=1 run_check render --render-test
 GDK_SCALE=2 SELECT_FOR_FIGMA_TEST_NARROW=1 SELECT_FOR_FIGMA_TEST_CLIPBOARD=1 SELECT_FOR_FIGMA_TEST_CURSOR=1 run_check render-scale2 --render-test
@@ -152,6 +170,10 @@ export SELECT_FOR_FIGMA_AUTH_TEST_URL="http://127.0.0.1:$(cat "$check_dir/port")
 run_check auth-close --auth-test
 export SELECT_FOR_FIGMA_AUTH_TEST_URL="http://127.0.0.1:$(cat "$check_dir/port")/start/blank"
 run_check auth-blank --auth-test
+export SELECT_FOR_FIGMA_AUTH_TEST_URL="http://127.0.0.1:$(cat "$check_dir/port")/start/account-close"
+SELECT_FOR_FIGMA_TEST_AUTH_ACCOUNT=1 run_check auth-account-close --auth-test
+export SELECT_FOR_FIGMA_AUTH_TEST_URL="http://127.0.0.1:$(cat "$check_dir/port")/start/account-blank"
+SELECT_FOR_FIGMA_TEST_AUTH_ACCOUNT=1 run_check auth-account-blank --auth-test
 export SELECT_FOR_FIGMA_AUTH_TEST_URL="http://127.0.0.1:$(cat "$check_dir/port")/notifications"
 SELECT_FOR_FIGMA_TEST_NOTIFICATIONS=1 run_check notifications --auth-test
 if [[ -z "${SELECT_FOR_FIGMA_CHECKS:-}" || " $SELECT_FOR_FIGMA_CHECKS " == *" notifications "* ]]; then
