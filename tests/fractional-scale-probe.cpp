@@ -93,9 +93,9 @@ static void change_scale() {
       g_variant_unref(monitor); g_variant_unref(monitors); g_variant_unref(serial); g_variant_unref(state);
     }, nullptr);
 }
-static void method_result(cef_dev_tools_message_observer_t *, cef_browser_t *, int, int success, const void *data, size_t size) {
+static void inspect_result(const void *data, size_t size) {
     busy = false;
-    if (!success || !size) return;
+    if (!size) return;
     auto *parser = json_parser_new();
     if (!json_parser_load_from_data(parser, static_cast<const char *>(data), size, nullptr)) { g_object_unref(parser); return; }
     auto *root = json_node_get_object(json_parser_get_root(parser));
@@ -141,6 +141,17 @@ static void method_result(cef_dev_tools_message_observer_t *, cef_browser_t *, i
       }, nullptr);
     }
 }
+static void method_result(cef_dev_tools_message_observer_t *, cef_browser_t *, int, int success, const void *data, size_t size) {
+  if (!success || !size) { busy = false; return; }
+  // Snapshotting GLArea can emit resize/render signals. Defer until CEF's
+  // message-pump callback returns, just like the application's thumbnails.
+  auto *reply = new std::string(static_cast<const char *>(data), size);
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer p) -> gboolean {
+    auto *reply = static_cast<std::string *>(p);
+    inspect_result(reply->data(), reply->size());
+    return G_SOURCE_REMOVE;
+  }, reply, +[](gpointer p) { delete static_cast<std::string *>(p); });
+}
 static gboolean tick(gpointer) {
   if (stage == G_N_ELEMENTS(scales)) return G_SOURCE_REMOVE;
   if (g_get_monotonic_time() - started > 20000000) fail("timeout");
@@ -151,7 +162,7 @@ static gboolean tick(gpointer) {
   if (std::abs(gdk_surface_get_scale(surface) - scales[stage]) > .001) return G_SOURCE_CONTINUE;
   if (!scale_changed) scale_changed = g_get_monotonic_time();
   busy = true;
-  const char *request = R"CDP({"id":1,"method":"Runtime.evaluate","params":{"expression":"({dpr:devicePixelRatio,width:innerWidth,height:innerHeight})","returnByValue":true}})CDP";
+  const char *request = R"CDP({"id":1,"method":"Runtime.evaluate","params":{"expression":"new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve({dpr:devicePixelRatio,width:innerWidth,height:innerHeight}))))","returnByValue":true,"awaitPromise":true}})CDP";
   if (!host->send_dev_tools_message(host, request, strlen(request))) busy = false;
   return G_SOURCE_CONTINUE;
 }
