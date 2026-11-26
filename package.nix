@@ -2,6 +2,11 @@
 let
   lib = pkgs.lib;
   system = "x86_64-linux";
+  # GTK4.22 GLArea otherwise resamples fractional Chromium frames through an integer-sized texture.
+  gtk4 = assert pkgs.gtk4.version == "4.22.4"; pkgs.gtk4.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ./nix/gtk-glarea-fractional.patch ];
+  });
+  libadwaita = pkgs.libadwaita.override { inherit gtk4; };
   uiLibraries = with pkgs; [ gtk4 libadwaita json-glib libepoxy fontconfig freetype libsodium libsecret libsoup_3 ];
   chromiumLibraries = with pkgs; [
     stdenv.cc.cc.lib glib nss nspr dbus at-spi2-core systemd
@@ -35,13 +40,13 @@ let
   };
   package = pkgs.stdenv.mkDerivation {
     pname = "select-for-figma";
-    version = "1.0.2";
+    version = "1.0.3";
     src = lib.cleanSourceWith {
       src = ./.;
       filter = path: type:
         !(builtins.elem (baseNameOf path) [ ".deps" "build" ".git" ".direnv" "result" ]);
     };
-    nativeBuildInputs = buildTools ++ [ pkgs.autoPatchelfHook pkgs.wrapGAppsHook4 ];
+    nativeBuildInputs = buildTools ++ [ pkgs.autoPatchelfHook pkgs.patchelf pkgs.wrapGAppsHook4 ];
     buildInputs = uiLibraries ++ chromiumLibraries;
     cmakeFlags = [ "-DCEF_ROOT=${cefSdk}" ];
     doCheck = true;
@@ -50,12 +55,20 @@ let
       ctest --output-on-failure
       runHook postCheck
     '';
+    # Resolve bundled CEF first, then select our app-local GTK over the stock build-hook dependency.
+    dontAutoPatchelf = true;
+    postFixup = ''
+      autoPatchelf "$out"
+      executable="$out/lib/select-for-figma/select-for-figma"
+      patchelf --set-rpath "${lib.makeLibraryPath [ gtk4 libadwaita ]}:$(patchelf --print-rpath "$executable")" "$executable"
+    '';
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
       test -x "$out/bin/select-for-figma"
       test -x "$out/lib/select-for-figma/select-for-figma"
       test ! -L "$out/lib/select-for-figma/select-for-figma"
+      LD_TRACE_LOADED_OBJECTS=1 "$out/lib/select-for-figma/select-for-figma" | grep -F '${gtk4}/lib/libgtk-4.so.1'
       grep -Fxq 'Exec=select-for-figma %U' "$out/share/applications/io.github.doromiert.SelectForFigma.desktop"
       runHook postInstallCheck
     '';

@@ -11,6 +11,9 @@
     <p>Select for Figma uses Chromium to display Figma and GTK 4 with libadwaita for its desktop interface. Inspired by ReSketch.</p>
   </description>
   <releases>
+    <release version="1.0.3" date="2026-11-26">
+      <description><p>Render Chromium and its GTK graphics buffers at the native fractional display scale, including live monitor changes and popup placement.</p></description>
+    </release>
     <release version="1.0.2" date="2026-10-15">
       <description>
         <p>Use the Select for Figma name consistently for the application ID, resources, package paths, and development tools, while migrating existing saved data and KeePassXC connections.</p>

@@ -61,6 +61,9 @@ public:
       // OnBeforePopup applies our origin policy; OAuth must retain its opener.
       command->AppendSwitch("disable-popup-blocking");
       command->AppendSwitchWithValue("ozone-platform", g_getenv("WAYLAND_DISPLAY") ? "wayland" : "x11");
+      // OSR has no Chromium wl_surface. Its per-surface scale falls back to 1,
+      // overriding GetScreenInfo; GTK already supplies the native fractional scale.
+      command->AppendSwitchWithValue("disable-features", "WaylandFractionalScaleV1");
       command->AppendSwitchWithValue("use-angle", "gl-egl");
     }
   }

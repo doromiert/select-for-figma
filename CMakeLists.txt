@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SelectForFigma VERSION 1.0.2 LANGUAGES C CXX)
+project(SelectForFigma VERSION 1.0.3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
@@ -76,6 +76,9 @@ install(FILES "${CEF_ROOT}/LICENSE.txt" DESTINATION ${CMAKE_INSTALL_DATADIR}/lic
 install(FILES "${CEF_ROOT}/CREDITS.html" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/select-for-figma)
 
 if(BUILD_TESTING)
+  # Resolve GTK/CEF calls from the app under test, preserving its exact runtime libraries.
+  add_library(fractional-scale-probe MODULE tests/fractional-scale-probe.cpp)
+  target_include_directories(fractional-scale-probe SYSTEM PRIVATE "${CEF_ROOT}" ${GTK_INCLUDE_DIRS} ${SUPPORT_INCLUDE_DIRS})
   find_program(NODE_EXECUTABLE node REQUIRED)
   add_test(NAME zane-cursor-chat COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/zane-chat-test.mjs")
   add_test(NAME zane-editor-actions COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/zane-native-test.mjs")

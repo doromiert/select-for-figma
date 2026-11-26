@@ -44,6 +44,29 @@ Ctrl+C/Ctrl+Insert and Ctrl+X copy or cut web selections into the desktop clipbo
 
 Group cards match ordinary preview dimensions, with a 2×2 preview and the title underneath. Click one to reveal a full-width drawer directly beneath its row, growing downward with its heading visible first; the pointer stays aligned to the group and the other cards dim. Escape or the drawer’s collapse button closes it. Choose **New Tab Group…** from the main menu or the overview’s Tab Options menu to create a group with a new file tab. Right-click an existing tab for **New Group…** or **Move to Group**; right-click the group label/card to rename, collapse, or ungroup it. Drag group labels or overview cards to reorder whole groups; their members move together. Drag individual tabs within a group to reorder its members, onto another group to move it there, or out of the drawer into empty overview space to remove it from the group. Drop a tab onto the middle of another tab to create a group; use the edges to reorder. This works in both the header and overview. Drag a tab or whole group outside the window to open it in a new window, preserving the existing pages and the group’s last-used tab. Reordering uses the same live movement and animated settling as ordinary tabs. Members stay together in both the header and keyboard switching order. Groups are enabled in the normal app without flags. Right-click a tab and choose **Duplicate Tab** or **Add Copy to** to keep it in several groups or outside groups. Copies share one live browser and canvas state; closing a copy leaves the others open, and session restore preserves each placement. Opening a file reuses its copy in the current group, or outside groups when no group is focused. If its existing copies are elsewhere, Select creates a proxy in the current context without switching groups or loading another browser.
 
+## Fractional display scaling
+
+Chromium and its GTK graphics buffer use the window's fractional scale, including
+changes between monitors. The package carries an app-local GTK4.22.4 correction:
+upstream GLArea otherwise rounds its texture density to an integer. Recheck that
+patch before updating the pinned GTK version. Chromium's own Wayland fractional
+scale feature is disabled for windowless rendering: it otherwise replaces the
+GTK-provided scale with 1× because there is no Chromium window surface. Wayland
+GPU frame sharing stays enabled. Native input coordinates stay in
+logical pixels; page zoom and Figma canvas zoom retain their existing behavior.
+
+The native regression fixture uses a private HOME, D-Bus session and headless
+Mutter display. It checks Chromium's actual device pixel ratio, unchanged logical
+viewport, GLArea texture dimensions and scale-change latency at 100%, 166⅔%, 200%,
+125%, 150%, and 100%. It never changes a physical monitor or the desktop pointer.
+Inside `nix develop`, after the normal CMake build:
+
+```sh
+python3 tools/check-fractional-scale.py --select /path/to/installed/bin/select-for-figma \
+  --probe build-flake/libfractional-scale-probe.so --mutter /path/to/mutter
+# Add --gpu to check the shared-texture renderer as well as CPU upload.
+```
+
 ## Editor theme
 
 Figma's homepage and editor chrome use an Adwaita theme by default, inspired by [Rnote](https://rnote.flxzt.net/): rounded floating toolbars, quieter side panels, unified input fields and GNOME accent colors. It follows Select's Light, Dark or Follow System appearance and updates open documents immediately, including nested context menus and page selections. Canvas artwork, color swatches and document typography retain their original styling. Disable **Preferences → Appearance → Adwaita Editor Theme** to restore Figma's own styling. Sign-in pages retain their original styling. The theme uses Figma's UI color tokens and panel selectors; editor markup changes may require theme updates.

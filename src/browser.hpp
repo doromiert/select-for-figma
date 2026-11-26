@@ -139,6 +139,9 @@ private:
   bool auth_has_document_ = false;
   bool auth_return_pending_ = false;
   CefRect popup_rect_;
+  GdkSurface* scale_surface_ = nullptr;
+  double device_scale() const;
+  void watch_scale();
   guint thumbnail_idle_ = 0;
   GdkPaintable* thumbnail_source_ = nullptr;
   GdkPaintable* thumbnail_ = nullptr;

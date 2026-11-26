@@ -1,0 +1,85 @@
+--- a/gtk/gtkglarea.c
++++ b/gtk/gtkglarea.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "config.h"
++#include <math.h>
+ 
+ #include "config.h"
+ #include "gtkglarea.h"
+@@ -501,19 +502,29 @@
+ /*
+  * Allocates space of the right type and size for all the buffers
+  */
++/* Keep GL pixels at the native surface density instead of ceil(scale). */
++static double
++select_gl_area_scale (GtkWidget *widget)
++{
++  GtkNative *native = gtk_widget_get_native (widget);
++  GdkSurface *surface = native ? gtk_native_get_surface (native) : NULL;
++  return surface ? gdk_surface_get_scale (surface) : gtk_widget_get_scale_factor (widget);
++}
++
+ static void
+ gtk_gl_area_allocate_buffers (GtkGLArea *area)
+ {
+   GtkGLAreaPrivate *priv = gtk_gl_area_get_instance_private (area);
+   GtkWidget *widget = GTK_WIDGET (area);
+-  int scale, width, height;
++  double scale;
++  int width, height;
+ 
+   if (priv->context == NULL)
+     return;
+ 
+-  scale = gtk_widget_get_scale_factor (widget);
+-  width = gtk_widget_get_width (widget) * scale;
+-  height = gtk_widget_get_height (widget) * scale;
++  scale = select_gl_area_scale (widget);
++  width = (int) ceil (gtk_widget_get_width (widget) * scale);
++  height = (int) ceil (gtk_widget_get_height (widget) * scale);
+ 
+   if (priv->has_depth_buffer || priv->has_stencil_buffer)
+     {
+@@ -532,7 +543,8 @@
+ {
+   GtkGLAreaPrivate *priv = gtk_gl_area_get_instance_private (area);
+   GtkWidget *widget = GTK_WIDGET (area);
+-  int scale, width, height;
++  double scale;
++  int width, height;
+ 
+   if (priv->context == NULL)
+     return;
+@@ -542,9 +554,9 @@
+ 
+   g_assert (priv->texture->gl_texture == NULL);
+ 
+-  scale = gtk_widget_get_scale_factor (widget);
+-  width = gtk_widget_get_width (widget) * scale;
+-  height = gtk_widget_get_height (widget) * scale;
++  scale = select_gl_area_scale (widget);
++  width = (int) ceil (gtk_widget_get_width (widget) * scale);
++  height = (int) ceil (gtk_widget_get_height (widget) * scale);
+ 
+   if (gdk_gl_texture_builder_get_width (priv->texture->builder) != width ||
+       gdk_gl_texture_builder_get_height (priv->texture->builder) != height)
+@@ -759,12 +771,13 @@
+   GtkGLArea *area = GTK_GL_AREA (widget);
+   GtkGLAreaPrivate *priv = gtk_gl_area_get_instance_private (area);
+   gboolean unused;
+-  int w, h, scale;
++  int w, h;
++  double scale;
+   GLenum status;
+ 
+-  scale = gtk_widget_get_scale_factor (widget);
+-  w = gtk_widget_get_width (widget) * scale;
+-  h = gtk_widget_get_height (widget) * scale;
++  scale = select_gl_area_scale (widget);
++  w = (int) ceil (gtk_widget_get_width (widget) * scale);
++  h = (int) ceil (gtk_widget_get_height (widget) * scale);
+ 
+   if (w == 0 || h == 0)
+     return;

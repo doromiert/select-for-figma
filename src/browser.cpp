@@ -101,14 +101,14 @@ Browser::Browser(std::string address, bool software) : url(std::move(address)), 
   g_signal_connect_swapped(retry, "clicked", G_CALLBACK(+[](Browser* self) { self->reload(); }), this);
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), error_page_);
   gtk_widget_set_visible(error_page_, false);
-  g_signal_connect(area_, "realize", G_CALLBACK(+[](GtkGLArea*, Browser* self) { self->init_gl(); }), this);
-  g_signal_connect(area_, "unrealize", G_CALLBACK(+[](GtkGLArea*, Browser* self) { self->clear_gl(); }), this);
+  g_signal_connect(area_, "realize", G_CALLBACK(+[](GtkGLArea*, Browser* self) { self->init_gl(); self->watch_scale(); }), this);
+  g_signal_connect(area_, "unrealize", G_CALLBACK(+[](GtkGLArea*, Browser* self) {
+    if (self->scale_surface_) g_signal_handlers_disconnect_by_data(self->scale_surface_, self);
+    g_clear_object(&self->scale_surface_); self->clear_gl();
+  }), this);
   g_signal_connect(area_, "render", G_CALLBACK(+[](GtkGLArea*, GdkGLContext*, Browser* self) -> gboolean { self->render(); return true; }), this);
   g_signal_connect(area_, "resize", G_CALLBACK(+[](GtkGLArea*, int, int, Browser* self) {
     if (self->browser_) self->browser_->GetHost()->WasResized();
-  }), this);
-  g_signal_connect(area_, "notify::scale-factor", G_CALLBACK(+[](GObject*, GParamSpec*, Browser* self) {
-    if (self->browser_) { self->browser_->GetHost()->NotifyScreenInfoChanged(); self->browser_->GetHost()->WasResized(); }
   }), this);
   g_signal_connect(area_, "map", G_CALLBACK(+[](GtkWidget*, Browser* self) {
     if (!self->loaded) self->start();
@@ -133,6 +133,8 @@ Browser::Browser(std::string address, bool software) : url(std::move(address)), 
   setup_input();
 }
 Browser::~Browser() {
+  if (scale_surface_) g_signal_handlers_disconnect_by_data(scale_surface_, this);
+  g_clear_object(&scale_surface_);
   g_signal_handlers_disconnect_by_data(adw_style_manager_get_default(), this);
   g_clear_pointer(&account_pixels_,g_bytes_unref);
   if (thumbnail_idle_) g_source_remove(thumbnail_idle_);
@@ -326,9 +328,31 @@ void Browser::GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) {
     if (auto* host = gtk_widget_get_parent(overlay_)) view = host;
   rect = CefRect(0,0,background ? 1100 : std::max(1,gtk_widget_get_width(view)),background ? 750 : std::max(1,gtk_widget_get_height(view)));
 }
+double Browser::device_scale() const {
+  auto* native = gtk_widget_get_native(area_);
+  auto* surface = native ? gtk_native_get_surface(native) : nullptr;
+  return surface ? gdk_surface_get_scale(surface) : gtk_widget_get_scale_factor(area_);
+}
+void Browser::watch_scale() {
+  if (scale_surface_) g_signal_handlers_disconnect_by_data(scale_surface_, this);
+  auto* native = gtk_widget_get_native(area_);
+  g_clear_object(&scale_surface_);
+  auto* surface = native ? gtk_native_get_surface(native) : nullptr;
+  if (!surface) return;
+  scale_surface_ = GDK_SURFACE(g_object_ref(surface));
+  g_signal_connect(scale_surface_, "notify::scale", G_CALLBACK(+[](GObject*, GParamSpec*, Browser* self) {
+    // Fractional changes can leave GtkWidget's integer scale-factor unchanged.
+    gtk_widget_queue_allocate(self->area_);
+    gtk_gl_area_queue_render(GTK_GL_AREA(self->area_));
+    if (self->browser_) {
+      self->browser_->GetHost()->NotifyScreenInfoChanged();
+      self->browser_->GetHost()->WasResized();
+    }
+  }), this);
+}
 bool Browser::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& info) {
   CefRect rect; GetViewRect(browser, rect);
-  info.device_scale_factor = gtk_widget_get_scale_factor(area_);
+  info.device_scale_factor = device_scale();
   info.depth = 32; info.depth_per_component = 8; info.rect = info.available_rect = rect;
   return true;
 }
@@ -368,8 +392,9 @@ void Browser::render() {
   glGetBooleanv(GL_COLOR_WRITEMASK,color_mask); glGetIntegerv(GL_VIEWPORT,old_viewport); glGetIntegerv(GL_CURRENT_PROGRAM,&old_program);
   glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&old_vao); glGetIntegerv(GL_ACTIVE_TEXTURE,&old_active); glActiveTexture(GL_TEXTURE0); glGetIntegerv(GL_TEXTURE_BINDING_2D,&old_texture);
   glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-  const int scale = gtk_widget_get_scale_factor(area_);
-  const int width = gtk_widget_get_width(area_) * scale, height = gtk_widget_get_height(area_) * scale;
+  const double scale = device_scale();
+  const int width = std::ceil(gtk_widget_get_width(area_) * scale);
+  const int height = std::ceil(gtk_widget_get_height(area_) * scale);
   glViewport(0, 0, width, height);
   glClearColor(1, 1, 1, 1); glClear(GL_COLOR_BUFFER_BIT);
   glUseProgram(program_); glBindVertexArray(vao_); glActiveTexture(GL_TEXTURE0);
@@ -380,8 +405,9 @@ void Browser::render() {
   }
   if (popup_visible_ && popup_texture_) {
     glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glViewport(popup_rect_.x * scale, height - (popup_rect_.y + popup_rect_.height) * scale,
-        popup_rect_.width * scale, popup_rect_.height * scale);
+    const int left = std::lround(popup_rect_.x * scale), right = std::lround((popup_rect_.x + popup_rect_.width) * scale);
+    const int top = std::lround(popup_rect_.y * scale), bottom = std::lround((popup_rect_.y + popup_rect_.height) * scale);
+    glViewport(left, height - bottom, right - left, bottom - top);
     glBindTexture(GL_TEXTURE_2D, popup_texture_); glUniform1i(glGetUniformLocation(program_, "bgra"), popup_bgra_);
     glDrawArrays(GL_TRIANGLES, 0, 3); glDisable(GL_BLEND);
   }
