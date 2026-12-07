@@ -2,8 +2,8 @@
 let
   lib = pkgs.lib;
   system = "x86_64-linux";
-  # GTK4.22 GLArea otherwise resamples fractional Chromium frames through an integer-sized texture.
-  gtk4 = assert pkgs.gtk4.version == "4.22.4"; pkgs.gtk4.overrideAttrs (old: {
+  # These GTK versions resample fractional Chromium frames through an integer-sized GLArea texture.
+  gtk4 = assert builtins.elem pkgs.gtk4.version [ "4.22.4" "4.24.1" ]; pkgs.gtk4.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ./nix/gtk-glarea-fractional.patch ];
   });
   libadwaita = pkgs.libadwaita.override { inherit gtk4; };
