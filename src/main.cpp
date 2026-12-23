@@ -64,8 +64,6 @@ public:
       // OSR has no Chromium wl_surface. Its per-surface scale falls back to 1,
       // overriding GetScreenInfo; GTK already supplies the native fractional scale.
       command->AppendSwitchWithValue("disable-features", "WaylandFractionalScaleV1");
-      // Dawn needs Vulkan for WebGPU on Linux. Keep WebGL and OSR on EGL.
-      command->AppendSwitchWithValue("enable-features", "Vulkan");
       command->AppendSwitchWithValue("use-angle", "gl-egl");
     }
   }
