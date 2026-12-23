@@ -62,6 +62,10 @@ let
       executable="$out/lib/select-for-figma/select-for-figma"
       patchelf --set-rpath "${lib.makeLibraryPath [ gtk4 libadwaita ]}:$(patchelf --print-rpath "$executable")" "$executable"
     '';
+    # CEF's bundled Vulkan loader searches XDG data directories for GPU drivers.
+    preFixup = ''
+      gappsWrapperArgs+=(--suffix XDG_DATA_DIRS : /run/opengl-driver/share)
+    '';
     doInstallCheck = true;
     installCheckPhase = ''
       runHook preInstallCheck
